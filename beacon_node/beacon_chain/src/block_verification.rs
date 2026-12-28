@@ -87,6 +87,10 @@ use state_processing::per_block_processing::{
         verify_execution_request_list_lengths_izar, verify_gossip_signature_lengths,
         verify_signature_counts,
     },
+    pq_das::{
+        verify_execution_request_list_lengths_pq_das, verify_gossip_signature_lengths_pq_das,
+        verify_signature_counts_pq_das, verify_validator_signature_pq_das,
+    },
     process_operations::verify_operation_list_lengths,
     verify_execution_request_list_lengths,
 };
@@ -109,6 +113,7 @@ use store::{Error as DBError, KeyValueStore};
 use strum::{AsRefStr, IntoStaticStr};
 use task_executor::JoinHandle;
 use tracing::{Instrument, Span, debug, debug_span, error, info_span, instrument};
+use tree_hash::TreeHash;
 use types::{
     BeaconBlockRef, BeaconState, BeaconStateError, BlobsList, ChainSpec, ColumnIndex,
     DataColumnSidecarList, Epoch, EthSpec, ExecutionBlockHash, FullPayload, Hash256,
@@ -1092,6 +1097,19 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 .map_err(BlockError::PerBlockProcessingError)?;
         }
 
+        if let Ok(parent_execution_requests) =
+            block.message().body().parent_execution_requests_pq_das()
+        {
+            verify_operation_list_lengths(block.message().body())
+                .map_err(BlockError::PerBlockProcessingError)?;
+            verify_execution_request_list_lengths_pq_das(parent_execution_requests)
+                .map_err(BlockError::PerBlockProcessingError)?;
+            verify_signature_counts_pq_das(block.message().body(), &chain.spec)
+                .map_err(BlockError::PerBlockProcessingError)?;
+            verify_gossip_signature_lengths_pq_das(block.message().body())
+                .map_err(BlockError::PerBlockProcessingError)?;
+        }
+
         // Do not gossip a block from a finalized slot.
         check_block_against_finalized_slot(block.message(), block_root, chain)?;
 
@@ -1215,6 +1233,32 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 chain.genesis_validators_root,
                 &chain.spec,
             )
+        } else if block.fork_name_unchecked().pq_das_enabled() {
+            let head = chain.canonical_head.cached_head();
+            let head_state = &head.snapshot.beacon_state;
+            let proposer_index = block.message().proposer_index() as usize;
+            let sig = block
+                .signature_pq_das()
+                .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))?;
+            let domain = chain.spec.get_domain(
+                block_epoch,
+                types::Domain::BeaconProposer,
+                &fork,
+                chain.genesis_validators_root,
+            );
+            let signing_root = types::SigningData {
+                object_root: block_root,
+                domain,
+            }
+            .tree_hash_root();
+            verify_validator_signature_pq_das(
+                head_state,
+                proposer_index,
+                block_epoch,
+                signing_root,
+                sig,
+            )
+            .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))?
         } else {
             let pubkeys = chain.head_pubkeys();
             let pubkey = pubkeys
@@ -1426,6 +1470,32 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
                         chain.genesis_validators_root,
                         &chain.spec,
                     )
+                } else if block.as_block().fork_name_unchecked().pq_das_enabled() {
+                    let proposer_index = block.message().proposer_index() as usize;
+                    let block_epoch = block.slot().epoch(T::EthSpec::slots_per_epoch());
+                    let sig = block
+                        .as_block()
+                        .signature_pq_das()
+                        .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))?;
+                    let domain = chain.spec.get_domain(
+                        block_epoch,
+                        types::Domain::BeaconProposer,
+                        &state.fork(),
+                        chain.genesis_validators_root,
+                    );
+                    let signing_root = types::SigningData {
+                        object_root: block_root,
+                        domain,
+                    }
+                    .tree_hash_root();
+                    verify_validator_signature_pq_das(
+                        &state,
+                        proposer_index,
+                        block_epoch,
+                        signing_root,
+                        sig,
+                    )
+                    .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))?
                 } else {
                     let pubkey = pubkey_cache
                         .get_for_state(&state, block.message().proposer_index() as usize)

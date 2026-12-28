@@ -286,13 +286,20 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         envelope.envelope().as_ref(),
                         SignedExecutionPayloadEnvelope::Izar(_)
                     );
-                    if is_izar_envelope != block.fork_name_unchecked().izar_enabled() {
+                    let is_pq_das_envelope = matches!(
+                        envelope.envelope().as_ref(),
+                        SignedExecutionPayloadEnvelope::PqDas(_)
+                    );
+                    if is_izar_envelope != block.fork_name_unchecked().izar_enabled()
+                        || is_pq_das_envelope != block.fork_name_unchecked().pq_das_enabled()
+                    {
                         return Err(HistoricalBlockError::InvalidEnvelope {
                             block_root,
                             reason: "envelope is not of the fork of its block".to_string(),
                         });
                     }
                     if is_izar_envelope
+                        || is_pq_das_envelope
                         || envelope.envelope().builder_index() == BUILDER_INDEX_SELF_BUILD
                     {
                         envelopes_to_verify.push((
@@ -457,13 +464,63 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         &signed_envelope.signature,
                     ));
                 }
-                // TODO(pq-das): verify PQ-DAS backfilled envelope signatures in Milestone 2/5.
-                SignedExecutionPayloadEnvelope::PqDas(_) => {
-                    return Err(HistoricalBlockError::InvalidEnvelope {
-                        block_root: *envelope_block_root,
-                        reason: "PQ-DAS historical envelope verification not implemented"
-                            .to_string(),
-                    });
+                SignedExecutionPayloadEnvelope::PqDas(signed_envelope) => {
+                    use state_processing::per_block_processing::pq_das::{
+                        verify_builder_signature_pq_das, verify_validator_signature_pq_das,
+                    };
+                    use types::{Domain, SignedRoot};
+
+                    let domain = self.spec.get_domain(
+                        *epoch,
+                        Domain::BeaconBuilder,
+                        &fork,
+                        self.genesis_validators_root,
+                    );
+                    let signing_root = signed_envelope.message.signing_root(domain);
+                    let builder_index = signed_envelope.message.builder_index;
+                    let valid = if builder_index == BUILDER_INDEX_SELF_BUILD {
+                        verify_validator_signature_pq_das(
+                            head_state,
+                            *proposer_index as usize,
+                            *epoch,
+                            signing_root,
+                            &signed_envelope.signature,
+                        )
+                        .map_err(|_| HistoricalBlockError::InvalidEnvelope {
+                            block_root: *envelope_block_root,
+                            reason: "missing proposer for pq_das envelope".to_string(),
+                        })?
+                    } else if head_state
+                        .builders()
+                        .ok()
+                        .and_then(|b| b.get(builder_index as usize))
+                        .is_some()
+                    {
+                        verify_builder_signature_pq_das(
+                            head_state,
+                            builder_index,
+                            *epoch,
+                            signing_root,
+                            &signed_envelope.signature,
+                        )
+                        .map_err(|_| HistoricalBlockError::InvalidEnvelope {
+                            block_root: *envelope_block_root,
+                            reason: "invalid builder lookup for pq_das envelope".to_string(),
+                        })?
+                    } else {
+                        debug!(
+                            block_root = ?envelope_block_root,
+                            builder_index,
+                            "Not verifying backfilled pq_das envelope signature of unknown builder"
+                        );
+                        continue;
+                    };
+                    if !valid {
+                        return Err(HistoricalBlockError::InvalidEnvelope {
+                            block_root: *envelope_block_root,
+                            reason: "invalid pq_das envelope signature".to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -473,11 +530,22 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .iter()
             .map(|block| block.parent_root())
             .chain(iter::once(last_block_root));
-        let (izar_blocks, bls_blocks): (Vec<_>, Vec<_>) = signed_blocks
+        let mut izar_blocks = Vec::new();
+        let mut pq_das_blocks = Vec::new();
+        let mut bls_blocks = Vec::new();
+        for (block, block_root) in signed_blocks
             .iter()
             .zip_eq(block_roots)
             .filter(|&(_block, block_root)| block_root != self.genesis_block_root)
-            .partition(|(block, _block_root)| block.fork_name_unchecked().izar_enabled());
+        {
+            if block.fork_name_unchecked().izar_enabled() {
+                izar_blocks.push((block, block_root));
+            } else if block.fork_name_unchecked().pq_das_enabled() {
+                pq_das_blocks.push((block, block_root));
+            } else {
+                bls_blocks.push((block, block_root));
+            }
+        }
         let bls_signature_sets = bls_blocks
             .into_iter()
             .map(|(block, block_root)| {
@@ -508,16 +576,51 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .map_err(HistoricalBlockError::SignatureSet)?,
             );
         }
+        let has_pq_das_blocks = !pq_das_blocks.is_empty();
+        for (block, block_root) in pq_das_blocks {
+            use state_processing::per_block_processing::pq_das::verify_validator_signature_pq_das;
+            use tree_hash::TreeHash;
+            use types::{Domain, SigningData};
+
+            let proposer_index = block.message().proposer_index() as usize;
+            let block_epoch = block.message().epoch();
+            let fork = self.spec.fork_at_epoch(block_epoch);
+            let domain = self.spec.get_domain(
+                block_epoch,
+                Domain::BeaconProposer,
+                &fork,
+                self.genesis_validators_root,
+            );
+            let signing_root = SigningData {
+                object_root: block_root,
+                domain,
+            }
+            .tree_hash_root();
+            let sig = block
+                .signature_pq_das()
+                .map_err(|_| HistoricalBlockError::InvalidSignature)?;
+            let valid = verify_validator_signature_pq_das(
+                head_state,
+                proposer_index,
+                block_epoch,
+                signing_root,
+                sig,
+            )
+            .map_err(|_| HistoricalBlockError::InvalidSignature)?;
+            if !valid {
+                return Err(HistoricalBlockError::InvalidSignature);
+            }
+        }
         drop(setup_timer);
 
         // This function runs on a blocking thread of the beacon processor, so the BLS batch and
         // the XMSS signatures, which are verified in parallel on the rayon pool of that thread,
         // stay off the async executor.
         let verify_timer = metrics::start_timer(&metrics::BACKFILL_SIGNATURE_VERIFY_TIMES);
-        // A batch of Izar blocks only has no BLS signature. Otherwise an empty batch of BLS
+        // A batch of Izar/PQ-DAS blocks only has no BLS signature. Otherwise an empty batch of BLS
         // signatures is not valid.
         let bls_signatures_valid = (bls_signature_sets.is_empty()
-            && !xmss_signature_sets.is_empty())
+            && (!xmss_signature_sets.is_empty() || has_pq_das_blocks))
             || ParallelSignatureSets::from(bls_signature_sets).verify();
         if !bls_signatures_valid || !verify_xmss_signature_sets(&xmss_signature_sets) {
             return Err(HistoricalBlockError::InvalidSignature);

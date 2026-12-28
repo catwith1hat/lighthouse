@@ -41,6 +41,8 @@ pub struct GossipBidCacheInner<E: EthSpec> {
     highest_bid: HighestBidMap<E>,
     /// Izar bids only participate in gossip. Keep values, never propose an external bid.
     izar_values: BTreeMap<Slot, HashMap<BidParent, u64>>,
+    /// `pq_das` bids only participate in gossip until PQ-aware bid selection is added.
+    pq_das_values: BTreeMap<Slot, HashMap<BidParent, u64>>,
     /// The number of gossip-verified bids accepted for each `(BidParent, BuilderIndex)`, per slot.
     ///
     /// Used to enforce the builder bid limit for each parent and slot.
@@ -74,6 +76,67 @@ impl<E: EthSpec> GossipVerifiedPayloadBidCache<E> {
             .get(&slot)?
             .get(&parent)
             .copied()
+    }
+
+    pub(super) fn pq_das_value(&self, slot: Slot, parent: BidParent) -> Option<u64> {
+        self.inner
+            .read()
+            .pq_das_values
+            .get(&slot)?
+            .get(&parent)
+            .copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_pq_das_for_testing(
+        &self,
+        bid: &ExecutionPayloadBid<E>,
+        limit: u64,
+    ) -> Result<(), super::PayloadBidError> {
+        self.observe_pq_das(bid, limit)
+    }
+
+    /// Recheck per-builder and highest-bid limits atomically for a `pq_das` gossip bid.
+    pub(super) fn observe_pq_das(
+        &self,
+        bid: &ExecutionPayloadBid<E>,
+        limit: u64,
+    ) -> Result<(), super::PayloadBidError> {
+        let slot = bid.slot;
+        let parent = BidParent::from_bid(bid);
+        let builder_index = bid.builder_index;
+        let mut inner = self.inner.write();
+        if let Some(&cached_value) = inner
+            .pq_das_values
+            .get(&slot)
+            .and_then(|values| values.get(&parent))
+            && cached_value >= bid.value
+        {
+            return Err(super::PayloadBidError::BidValueBelowCached {
+                cached_value,
+                incoming_value: bid.value,
+            });
+        }
+        let count = inner
+            .builder_bid_counts
+            .entry(slot)
+            .or_default()
+            .entry((parent, builder_index))
+            .or_default();
+        if *count >= limit {
+            return Err(super::PayloadBidError::BuilderBidLimitReached {
+                builder_index,
+                slot,
+                limit,
+            });
+        }
+        *count = count.saturating_add(1);
+        inner
+            .pq_das_values
+            .entry(slot)
+            .or_default()
+            .insert(parent, bid.value);
+        Ok(())
     }
 
     /// Recheck the per-builder and highest-bid limits atomically after signature verification.
@@ -191,6 +254,7 @@ impl<E: EthSpec> GossipVerifiedPayloadBidCache<E> {
         let mut inner = self.inner.write();
         inner.highest_bid = inner.highest_bid.split_off(&current_slot);
         inner.izar_values = inner.izar_values.split_off(&current_slot);
+        inner.pq_das_values = inner.pq_das_values.split_off(&current_slot);
         inner.builder_bid_counts = inner.builder_bid_counts.split_off(&current_slot);
     }
 }

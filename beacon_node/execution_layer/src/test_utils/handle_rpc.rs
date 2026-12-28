@@ -222,6 +222,14 @@ pub async fn handle_rpc<E: EthSpec>(
                         ));
                     }
                 }
+                ForkName::PqDas => {
+                    if method != ENGINE_NEW_PAYLOAD_V5 {
+                        return Err((
+                            format!("{} called after PqDas fork!", method),
+                            GENERIC_ERROR_CODE,
+                        ));
+                    }
+                }
                 _ => unreachable!(),
             };
 
@@ -379,20 +387,20 @@ pub async fn handle_rpc<E: EthSpec>(
                 ));
             }
 
-            // validate method called correctly according to izar fork time
-            if ctx
-                .execution_block_generator
-                .read()
-                .get_fork_at_timestamp(response.timestamp())
-                == ForkName::Izar
-                && (method == ENGINE_GET_PAYLOAD_V1
-                    || method == ENGINE_GET_PAYLOAD_V2
-                    || method == ENGINE_GET_PAYLOAD_V3
-                    || method == ENGINE_GET_PAYLOAD_V4
-                    || method == ENGINE_GET_PAYLOAD_V5)
+            // validate method called correctly according to izar/pq_das fork time
+            if matches!(
+                ctx.execution_block_generator
+                    .read()
+                    .get_fork_at_timestamp(response.timestamp()),
+                ForkName::Izar | ForkName::PqDas
+            ) && (method == ENGINE_GET_PAYLOAD_V1
+                || method == ENGINE_GET_PAYLOAD_V2
+                || method == ENGINE_GET_PAYLOAD_V3
+                || method == ENGINE_GET_PAYLOAD_V4
+                || method == ENGINE_GET_PAYLOAD_V5)
             {
                 return Err((
-                    format!("{} called after Izar fork!", method),
+                    format!("{} called after Izar/PqDas fork!", method),
                     FORK_REQUEST_MISMATCH_ERROR_CODE,
                 ));
             }
@@ -494,8 +502,14 @@ pub async fn handle_rpc<E: EthSpec>(
                     })
                 }
                 ENGINE_GET_PAYLOAD_V6 => {
+                    let is_pq_das = matches!(response, ExecutionPayload::PqDas(_));
                     Ok(match JsonExecutionPayload::try_from(response).unwrap() {
                         JsonExecutionPayload::Gloas(execution_payload) => {
+                            let default_requests = if is_pq_das {
+                                types::ExecutionRequests::PqDas(Default::default())
+                            } else {
+                                types::ExecutionRequests::Electra(Default::default())
+                            };
                             serde_json::to_value(JsonGetPayloadResponseGloas {
                                 execution_payload,
                                 block_value: Uint256::from(DEFAULT_MOCK_EL_PAYLOAD_VALUE_WEI),
@@ -507,9 +521,7 @@ pub async fn handle_rpc<E: EthSpec>(
                                     .into(),
                                 should_override_builder: false,
                                 execution_requests: maybe_execution_requests
-                                    .unwrap_or_else(|| {
-                                        types::ExecutionRequests::Electra(Default::default())
-                                    })
+                                    .unwrap_or(default_requests)
                                     .into(),
                             })
                             .unwrap()
@@ -750,6 +762,14 @@ pub async fn handle_rpc<E: EthSpec>(
                         if method != ENGINE_FORKCHOICE_UPDATED_V4 {
                             return Err((
                                 format!("{} called after Izar fork! Use V4.", method),
+                                FORK_REQUEST_MISMATCH_ERROR_CODE,
+                            ));
+                        }
+                    }
+                    ForkName::PqDas => {
+                        if method != ENGINE_FORKCHOICE_UPDATED_V4 {
+                            return Err((
+                                format!("{} called after PqDas fork! Use V4.", method),
                                 FORK_REQUEST_MISMATCH_ERROR_CODE,
                             ));
                         }

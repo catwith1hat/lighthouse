@@ -872,9 +872,11 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         // Update the ENR bitfield
                         self.libp2p.update_enr_subnet(subnet, true);
                     }
-                    // [Modified in Izar] Sync committees are removed: a node sets no bit of
+                    // [Modified in Izar/PQ-DAS] Sync committees are removed: a node sets no bit of
                     // `syncnets` in its ENR and `MetaData`.
-                    if !self.fork_context.current_fork_name().izar_enabled() {
+                    if !self.fork_context.current_fork_name().izar_enabled()
+                        && !self.fork_context.current_fork_name().pq_das_enabled()
+                    {
                         let subnet_max = <<T as BeaconChainTypes>::EthSpec as EthSpec>::SyncCommitteeSubnetCount::to_u64();
                         for subnet_id in 0..subnet_max {
                             let subnet = Subnet::SyncCommittee(SyncSubnetId::new(subnet_id));
@@ -1619,6 +1621,13 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         .send_gossip_voluntary_exit(message_id, peer_id, exit),
                 )
             }
+            PubsubMessage::VoluntaryExitPqDas(exit) => {
+                debug!(%peer_id, "Received a pq_das voluntary exit");
+                self.handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_gossip_voluntary_exit_pq_das(message_id, peer_id, exit),
+                )
+            }
             PubsubMessage::ProposerSlashing(proposer_slashing) => {
                 debug!(
                     %peer_id,
@@ -1642,10 +1651,29 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         .send_gossip_proposer_slashing_izar(message_id, peer_id, proposer_slashing),
                 )
             }
+            PubsubMessage::ProposerSlashingPqDas(proposer_slashing) => {
+                debug!(
+                    %peer_id,
+                    "Received a pq_das proposer slashing"
+                );
+                self.handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_gossip_proposer_slashing_pq_das(
+                            message_id,
+                            peer_id,
+                            proposer_slashing,
+                        ),
+                )
+            }
             PubsubMessage::ExecutionPayloadBidIzar(bid) => self
                 .handle_beacon_processor_send_result(
                     self.network_beacon_processor
                         .send_gossip_execution_payload_bid_izar(message_id, peer_id, bid),
+                ),
+            PubsubMessage::ExecutionPayloadBidPqDas(bid) => self
+                .handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_gossip_execution_payload_bid_pq_das(message_id, peer_id, bid),
                 ),
             PubsubMessage::ProposerPreferencesIzar(preferences) => self
                 .handle_beacon_processor_send_result(

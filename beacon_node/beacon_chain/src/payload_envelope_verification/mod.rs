@@ -475,10 +475,13 @@ pub fn build_new_payload_request<'a, E: EthSpec, P: types::AbstractExecPayload<E
                 execution_requests: &envelope.message.execution_requests,
             })
         }
-        SignedExecutionPayloadEnvelope::PqDas(_) => {
-            return Err(EnvelopeError::BeaconChainError(Box::new(
-                BeaconChainError::from(types::BeaconStateError::IncorrectStateVariant),
-            )));
+        SignedExecutionPayloadEnvelope::PqDas(envelope) => {
+            execution_layer::NewPayloadRequest::PqDas(execution_layer::NewPayloadRequestPqDas {
+                execution_payload: &envelope.message.payload,
+                versioned_hashes,
+                parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                execution_requests: &envelope.message.execution_requests,
+            })
         }
     })
 }

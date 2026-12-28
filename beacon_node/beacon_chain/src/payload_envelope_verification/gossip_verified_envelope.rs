@@ -28,9 +28,14 @@ use crate::{
 };
 use state_processing::builder_deposits_cache::OnboardBuildersCache;
 use state_processing::per_block_processing::{
+    pq_das::{
+        verify_builder_signature_pq_das, verify_execution_payload_envelope_signature_pq_das,
+        verify_validator_signature_pq_das,
+    },
     signature_sets::Error as SignatureSetError,
     xmss_signature_sets::execution_payload_envelope_xmss_signature_set,
 };
+use types::{Domain, SignedRoot};
 
 /// Bundles only the dependencies needed for gossip verification of execution payload envelopes,
 /// decoupling `GossipVerifiedEnvelope::new` from the full `BeaconChain`.
@@ -455,9 +460,35 @@ fn verify_unknown_block_envelope<T: BeaconChainTypes>(
             .map_err(|_| rejected("XMSS key not in head state"))?;
             envelope.verify_signature(&pubkey, &fork, ctx.genesis_validators_root, ctx.spec)
         }
-        // TODO(pq-das): verify PQ-DAS dual-mode envelope signature in Milestone 2/5.
-        SignedExecutionPayloadEnvelope::PqDas(_) => {
-            return Err(rejected("PQ-DAS envelope verification not implemented"));
+        SignedExecutionPayloadEnvelope::PqDas(envelope) => {
+            let envelope_epoch = slot.epoch(T::EthSpec::slots_per_epoch());
+            let domain = ctx.spec.get_domain(
+                envelope_epoch,
+                Domain::BeaconBuilder,
+                &fork,
+                ctx.genesis_validators_root,
+            );
+            let signing_root = envelope.message.signing_root(domain);
+            if builder_index == BUILDER_INDEX_SELF_BUILD {
+                let proposer_index = proposer_from_lookahead(&head.beacon_state, slot)
+                    .ok_or_else(|| rejected("proposer not in head lookahead"))?;
+                verify_validator_signature_pq_das(
+                    &head.beacon_state,
+                    proposer_index,
+                    envelope_epoch,
+                    signing_root,
+                    &envelope.signature,
+                )
+            } else {
+                verify_builder_signature_pq_das(
+                    &head.beacon_state,
+                    builder_index,
+                    envelope_epoch,
+                    signing_root,
+                    &envelope.signature,
+                )
+            }
+            .map_err(|_| rejected("PQ-DAS signer not in head state"))?
         }
     };
     if !is_valid {
@@ -563,6 +594,10 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
             signed_envelope.as_ref(),
             SignedExecutionPayloadEnvelope::Izar(_)
         ) != block.fork_name_unchecked().izar_enabled()
+            || matches!(
+                signed_envelope.as_ref(),
+                SignedExecutionPayloadEnvelope::PqDas(_)
+            ) != block.fork_name_unchecked().pq_das_enabled()
         {
             return Err(EnvelopeError::ForkMismatch);
         }
@@ -649,8 +684,27 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                         ctx.spec,
                     )
                 }
-                // TODO(pq-das): verify PQ-DAS self-built envelope signature in Milestone 2/5.
-                SignedExecutionPayloadEnvelope::PqDas(_) => false,
+                SignedExecutionPayloadEnvelope::PqDas(signed_envelope) => {
+                    let head = ctx.canonical_head.cached_head();
+                    let head_state = &head.snapshot.beacon_state;
+                    if proposer_index as usize >= head_state.validators().len() {
+                        return Err(EnvelopeError::UnknownValidator { proposer_index });
+                    }
+                    let domain = ctx.spec.get_domain(
+                        envelope_epoch,
+                        Domain::BeaconBuilder,
+                        &fork,
+                        ctx.genesis_validators_root,
+                    );
+                    let signing_root = signed_envelope.message.signing_root(domain);
+                    verify_validator_signature_pq_das(
+                        head_state,
+                        proposer_index as usize,
+                        envelope_epoch,
+                        signing_root,
+                        &signed_envelope.signature,
+                    )?
+                }
             };
             (is_valid, opt_snapshot)
         } else {
@@ -678,8 +732,17 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                         Err(_) => false,
                     }
                 }
-                // TODO(pq-das): verify PQ-DAS builder envelope signature in Milestone 2/5.
-                SignedExecutionPayloadEnvelope::PqDas(_) => false,
+                SignedExecutionPayloadEnvelope::PqDas(signed_envelope) => {
+                    match verify_execution_payload_envelope_signature_pq_das(
+                        &snapshot.pre_state,
+                        signed_envelope,
+                        ctx.spec,
+                    ) {
+                        Ok(valid) => valid,
+                        Err(SignatureSetError::BeaconStateError(e)) => return Err(e.into()),
+                        Err(_) => false,
+                    }
+                }
             };
             (is_valid, Some(Box::new(snapshot)))
         };

@@ -23,6 +23,8 @@ mod bid_selection;
 mod gloas;
 mod izar;
 mod izar_attestations;
+mod pq_das;
+mod pq_das_attestations;
 
 pub use gloas::PayloadEnvelopeContents;
 

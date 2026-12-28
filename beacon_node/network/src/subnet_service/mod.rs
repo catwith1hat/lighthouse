@@ -300,9 +300,9 @@ impl<T: BeaconChainTypes> SubnetService<T> {
                 Subscription::SyncCommittee(subscription) => {
                     metrics::inc_counter(&metrics::SYNC_COMMITTEE_SUBSCRIPTION_REQUESTS);
 
-                    // [Modified in Izar] Sync committees are removed: a node subscribes to no
+                    // [Modified in Izar/PQ-DAS] Sync committees are removed: a node subscribes to no
                     // sync committee subnet and sets no bit of `syncnets`.
-                    if self.current_fork_is_izar() {
+                    if self.current_fork_is_izar() || self.current_fork_is_pq_das() {
                         continue;
                     }
                     // NOTE: We assume all subscriptions have been verified before reaching this service
@@ -408,6 +408,16 @@ impl<T: BeaconChainTypes> SubnetService<T> {
                 .spec
                 .fork_name_at_slot::<T::EthSpec>(slot)
                 .izar_enabled()
+        })
+    }
+
+    /// Whether the `pq_das` fork is active at the current slot.
+    fn current_fork_is_pq_das(&self) -> bool {
+        self.beacon_chain.slot_clock.now().is_some_and(|slot| {
+            self.beacon_chain
+                .spec
+                .fork_name_at_slot::<T::EthSpec>(slot)
+                .pq_das_enabled()
         })
     }
 

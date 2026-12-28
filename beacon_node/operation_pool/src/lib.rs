@@ -12,7 +12,8 @@ pub use crate::bls_to_execution_changes::ReceivedPreCapella;
 pub use attestation::{AttMaxCover, PROPOSER_REWARD_DENOMINATOR, earliest_attestation_validators};
 pub use attestation_storage::{CompactAttestationRef, SplitAttestation};
 pub use attester_slashing::{
-    TrimAttesterSlashingError, split_shared_indices, trim_attester_slashing_izar,
+    TrimAttesterSlashingError, split_shared_indices, split_shared_indices_pq_das,
+    trim_attester_slashing_izar, trim_attester_slashing_pq_das,
 };
 pub use max_cover::MaxCover;
 pub use persistence::{
@@ -33,7 +34,7 @@ use rand::rng;
 use rand::seq::SliceRandom;
 use ssz::BitVector;
 use state_processing::per_block_processing::{
-    VerifySignatures, get_slashable_indices_modular, verify_exit,
+    VerifySignatures, get_slashable_indices_modular, pq_das::verify_exit_pq_das, verify_exit,
 };
 use state_processing::{SigVerifiedOp, VerifyOperation};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -42,10 +43,11 @@ use std::ptr;
 use typenum::Unsigned;
 use types::{
     AbstractExecPayload, Attestation, AttestationData, AttesterSlashing, AttesterSlashingIzar,
-    BeaconState, BeaconStateError, ChainSpec, Epoch, EthSpec, Hash256, PTC, PayloadAttestation,
-    PayloadAttestationData, PayloadAttestationMessage, ProposerSlashing, ProposerSlashingIzar,
-    SignedBeaconBlock, SignedBlsToExecutionChange, SignedVoluntaryExit, Slot, SyncAggregate,
-    SyncAggregateError, SyncCommitteeContribution, Validator,
+    AttesterSlashingPqDas, BeaconState, BeaconStateError, ChainSpec, Epoch, EthSpec, Hash256, PTC,
+    PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage, ProposerSlashing,
+    ProposerSlashingIzar, ProposerSlashingPqDas, SignedBeaconBlock, SignedBlsToExecutionChange,
+    SignedVoluntaryExit, SignedVoluntaryExitPqDas, Slot, SyncAggregate, SyncAggregateError,
+    SyncCommitteeContribution, Validator,
 };
 
 type SyncContributions<E> = RwLock<HashMap<SyncAggregateId, Vec<SyncCommitteeContribution<E>>>>;
@@ -63,8 +65,12 @@ pub struct OperationPool<E: EthSpec + Default> {
     /// Map from proposer index to slashing, for the slashings of the Izar fork, whose headers
     /// carry XMSS signatures. They are not persisted, see `PersistedOperationPool`.
     proposer_slashings_izar: RwLock<HashMap<u64, SigVerifiedOp<ProposerSlashingIzar, E>>>,
+    /// Map from proposer index to slashing for `pq_das` dual-mode proposer slashings.
+    proposer_slashings_pq_das: RwLock<HashMap<u64, SigVerifiedOp<ProposerSlashingPqDas, E>>>,
     /// Map from exiting validator to their exit data.
     voluntary_exits: RwLock<HashMap<u64, SigVerifiedOp<SignedVoluntaryExit, E>>>,
+    /// Map from exiting validator to their `pq_das` dual-mode exit data.
+    voluntary_exits_pq_das: RwLock<HashMap<u64, SigVerifiedOp<SignedVoluntaryExitPqDas, E>>>,
     /// Map from credential changing validator to their position in the queue.
     bls_to_execution_changes: RwLock<BlsToExecutionChanges<E>>,
     /// Map from payload attestation data to the aggregate for that data.
@@ -495,6 +501,17 @@ impl<E: EthSpec> OperationPool<E> {
         );
     }
 
+    /// Insert a proposer slashing of the `pq_das` fork into the pool.
+    pub fn insert_proposer_slashing_pq_das(
+        &self,
+        verified_proposer_slashing: SigVerifiedOp<ProposerSlashingPqDas, E>,
+    ) {
+        self.proposer_slashings_pq_das.write().insert(
+            verified_proposer_slashing.as_inner().proposer_index(),
+            verified_proposer_slashing,
+        );
+    }
+
     /// Insert an attester slashing into the pool.
     pub fn insert_attester_slashing(
         &self,
@@ -706,6 +723,121 @@ impl<E: EthSpec> OperationPool<E> {
         attester_slashings
     }
 
+    /// Get proposer slashings, attester slashings, and voluntary exits for a `pq_das` block.
+    pub fn get_slashings_and_exits_pq_das(
+        &self,
+        state: &BeaconState<E>,
+        spec: &ChainSpec,
+    ) -> (
+        Vec<ProposerSlashingPqDas>,
+        Vec<AttesterSlashingPqDas<E>>,
+        Vec<SignedVoluntaryExitPqDas>,
+    ) {
+        let proposer_slashings = filter_limit_operations(
+            self.proposer_slashings_pq_das.read().values(),
+            |slashing| {
+                slashing.signature_is_still_valid(&state.fork())
+                    && state
+                        .validators()
+                        .get(slashing.as_inner().proposer_index() as usize)
+                        .is_some_and(|validator| validator.is_slashable_at(state.current_epoch()))
+            },
+            |slashing| slashing.as_inner().clone(),
+            E::MaxProposerSlashings::to_usize(),
+        );
+
+        let mut to_be_slashed = proposer_slashings
+            .iter()
+            .map(ProposerSlashingPqDas::proposer_index)
+            .collect();
+
+        let attester_slashings = self.get_attester_slashings_pq_das(state, &mut to_be_slashed, spec);
+
+        let voluntary_exits = filter_limit_operations(
+            self.voluntary_exits_pq_das.read().values(),
+            |exit| {
+                !to_be_slashed.contains(&exit.as_inner().message.validator_index)
+                    && exit.signature_is_still_valid(&state.fork())
+                    && verify_exit_pq_das(
+                        state,
+                        None,
+                        exit.as_inner(),
+                        VerifySignatures::False,
+                        spec,
+                    )
+                    .is_ok()
+            },
+            |exit| exit.as_inner().clone(),
+            E::MaxVoluntaryExits::to_usize(),
+        );
+
+        (proposer_slashings, attester_slashings, voluntary_exits)
+    }
+
+    fn get_attester_slashings_pq_das(
+        &self,
+        state: &BeaconState<E>,
+        to_be_slashed: &mut HashSet<u64>,
+        spec: &ChainSpec,
+    ) -> Vec<AttesterSlashingPqDas<E>> {
+        let epoch = state.current_epoch();
+        let reader = self.attester_slashings.read();
+        let mut pooled_slashings = reader
+            .iter()
+            .filter(|slashing| slashing.signature_is_still_valid(&state.fork()))
+            .filter_map(|slashing| match slashing.as_inner() {
+                AttesterSlashing::PqDas(slashing) => Some(slashing),
+                AttesterSlashing::Base(_)
+                | AttesterSlashing::Electra(_)
+                | AttesterSlashing::Gloas(_)
+                | AttesterSlashing::Izar(_) => None,
+            })
+            .collect::<Vec<_>>();
+
+        let max_signatures = spec.max_attester_slashing_signatures_per_block as usize;
+        let max_indices_per_slashing = max_signatures / 2;
+        let mut remaining_signatures = max_signatures;
+        let mut attester_slashings = Vec::new();
+
+        while attester_slashings.len() < E::max_attester_slashings_pq_das() {
+            let max_indices = max_indices_per_slashing.min(remaining_signatures / 2);
+            let best_part = pooled_slashings
+                .iter()
+                .flat_map(|&slashing| {
+                    split_shared_indices_pq_das(slashing, max_indices, |index| {
+                        !to_be_slashed.contains(&index)
+                            && state
+                                .validators()
+                                .get(index as usize)
+                                .is_some_and(|validator| validator.is_slashable_at(epoch))
+                    })
+                    .into_iter()
+                    .map(move |indices| (slashing, indices))
+                })
+                .max_by_key(|(_, indices)| {
+                    indices
+                        .iter()
+                        .filter_map(|&index| state.get_effective_balance(index as usize).ok())
+                        .fold(0u64, u64::saturating_add)
+                });
+            let Some((slashing, indices)) = best_part else {
+                break;
+            };
+
+            match trim_attester_slashing_pq_das(slashing, &indices) {
+                Ok(trimmed_slashing) => {
+                    remaining_signatures =
+                        remaining_signatures.saturating_sub(indices.len().saturating_mul(2));
+                    to_be_slashed.extend(indices);
+                    attester_slashings.push(trimmed_slashing);
+                }
+                Err(_) => pooled_slashings.retain(|pooled| !ptr::eq(*pooled, slashing)),
+            }
+        }
+
+        attester_slashings
+    }
+
     /// Prune proposer slashings for validators which are already slashed or exited in the finalized
     /// epoch.
     pub fn prune_proposer_slashings(&self, finalized_state: &BeaconState<E>) {
@@ -718,6 +850,13 @@ impl<E: EthSpec> OperationPool<E> {
         );
         prune_validator_hash_map(
             &mut self.proposer_slashings_izar.write(),
+            |_, validator| {
+                validator.slashed || validator.exit_epoch <= finalized_state.current_epoch()
+            },
+            finalized_state,
+        );
+        prune_validator_hash_map(
+            &mut self.proposer_slashings_pq_das.write(),
             |_, validator| {
                 validator.slashed || validator.exit_epoch <= finalized_state.current_epoch()
             },
@@ -760,12 +899,22 @@ impl<E: EthSpec> OperationPool<E> {
         // One lock at a time: each guard is dropped at the end of its statement.
         let bls_slashings = self.proposer_slashings.read().len();
         let izar_slashings = self.proposer_slashings_izar.read().len();
-        bls_slashings.saturating_add(izar_slashings)
+        let pq_das_slashings = self.proposer_slashings_pq_das.read().len();
+        bls_slashings
+            .saturating_add(izar_slashings)
+            .saturating_add(pq_das_slashings)
     }
 
     /// Insert a voluntary exit that has previously been checked elsewhere.
     pub fn insert_voluntary_exit(&self, exit: SigVerifiedOp<SignedVoluntaryExit, E>) {
         self.voluntary_exits
+            .write()
+            .insert(exit.as_inner().message.validator_index, exit);
+    }
+
+    /// Insert a `pq_das` voluntary exit into the pool.
+    pub fn insert_voluntary_exit_pq_das(&self, exit: SigVerifiedOp<SignedVoluntaryExitPqDas, E>) {
+        self.voluntary_exits_pq_das
             .write()
             .insert(exit.as_inner().message.validator_index, exit);
     }
@@ -797,6 +946,11 @@ impl<E: EthSpec> OperationPool<E> {
     pub fn prune_voluntary_exits(&self, finalized_state: &BeaconState<E>, spec: &ChainSpec) {
         prune_validator_hash_map(
             &mut self.voluntary_exits.write(),
+            |_, validator| validator.exit_epoch != spec.far_future_epoch,
+            finalized_state,
+        );
+        prune_validator_hash_map(
+            &mut self.voluntary_exits_pq_das.write(),
             |_, validator| validator.exit_epoch != spec.far_future_epoch,
             finalized_state,
         );
@@ -914,7 +1068,9 @@ impl<E: EthSpec> OperationPool<E> {
 
     /// Total number of voluntary exits in the pool.
     pub fn num_voluntary_exits(&self) -> usize {
-        self.voluntary_exits.read().len()
+        let bls = self.voluntary_exits.read().len();
+        let pq_das = self.voluntary_exits_pq_das.read().len();
+        bls.saturating_add(pq_das)
     }
 
     /// Returns all known `Attestation` objects.
@@ -976,11 +1132,29 @@ impl<E: EthSpec> OperationPool<E> {
             .collect()
     }
 
+    /// Returns all known `ProposerSlashingPqDas` objects.
+    pub fn get_all_proposer_slashings_pq_das(&self) -> Vec<ProposerSlashingPqDas> {
+        self.proposer_slashings_pq_das
+            .read()
+            .values()
+            .map(|slashing| slashing.as_inner().clone())
+            .collect()
+    }
+
     /// Returns all known `SignedVoluntaryExit` objects.
     ///
     /// This method may return objects that are invalid for block inclusion.
     pub fn get_all_voluntary_exits(&self) -> Vec<SignedVoluntaryExit> {
         self.voluntary_exits
+            .read()
+            .values()
+            .map(|exit| exit.as_inner().clone())
+            .collect()
+    }
+
+    /// Returns all known `SignedVoluntaryExitPqDas` objects.
+    pub fn get_all_voluntary_exits_pq_das(&self) -> Vec<SignedVoluntaryExitPqDas> {
+        self.voluntary_exits_pq_das
             .read()
             .values()
             .map(|exit| exit.as_inner().clone())
@@ -3286,5 +3460,129 @@ mod release_tests {
             1,
             "Attestations with index = 1 (with payload) should be included later"
         );
+    }
+}
+
+#[cfg(test)]
+mod pq_das_tests {
+    use super::*;
+
+    #[test]
+    fn pq_das_trim_attester_slashing_and_get_slashings_and_exits() {
+        use ssz_types::ProgressiveVariableList;
+        use types::{
+            AttestationData, BeaconBlockHeader, ConsensusSignature, Domain, ForkName,
+            IndexedAttestationPqDas, MinimalEthSpec, SignedBeaconBlockHeaderPqDas, SignedRoot,
+            VoluntaryExit,
+        };
+
+        type E = MinimalEthSpec;
+        let spec = ForkName::PqDas.make_genesis_spec(E::default_spec());
+        let harness = beacon_chain::test_utils::BeaconChainHarness::builder(E::default())
+            .spec(std::sync::Arc::new(spec.clone()))
+            .deterministic_keypairs(8)
+            .fresh_ephemeral_store()
+            .build();
+        let mut state: BeaconState<E> = harness.get_current_state();
+        let keys = harness.validator_keypairs.clone();
+        assert_eq!(state.fork_name_unchecked(), ForkName::PqDas);
+        *state.slot_mut() = Slot::new(spec.shard_committee_period * E::slots_per_epoch());
+        *state.fork_mut() = spec.fork_at_epoch(state.current_epoch());
+
+        let pool = OperationPool::<E>::default();
+
+        // Validator 0: proposer slashing (BLS mode).
+        let prop_domain = spec.get_domain(
+            state.current_epoch(),
+            Domain::BeaconProposer,
+            &state.fork(),
+            state.genesis_validators_root(),
+        );
+        let mk_hdr = |b: u8| {
+            let msg = BeaconBlockHeader {
+                slot: state.slot(),
+                proposer_index: 0,
+                parent_root: Hash256::ZERO,
+                state_root: Hash256::ZERO,
+                body_root: Hash256::repeat_byte(b),
+            };
+            let sig = ConsensusSignature::from_bls(&keys[0].sk.sign(msg.signing_root(prop_domain)));
+            SignedBeaconBlockHeaderPqDas {
+                message: msg,
+                signature: sig,
+            }
+        };
+        let prop_slashing = ProposerSlashingPqDas {
+            signed_header_1: mk_hdr(1),
+            signed_header_2: mk_hdr(2),
+        };
+        let verified_prop = prop_slashing.clone().validate(&state, &spec).unwrap();
+        pool.insert_proposer_slashing_pq_das(verified_prop);
+
+        // Validators 0, 1, 2 in attester slashing (0 already slashed by proposer slashing, so
+        // trimming keeps only [1, 2]).
+        let att_domain = spec.get_domain(
+            state.current_epoch(),
+            Domain::BeaconAttester,
+            &state.fork(),
+            state.genesis_validators_root(),
+        );
+        let mk_idx = |root_b: u8, indices: Vec<u64>| {
+            let data = AttestationData {
+                slot: state.slot(),
+                beacon_block_root: Hash256::repeat_byte(root_b),
+                ..Default::default()
+            };
+            let sr = data.signing_root(att_domain);
+            let sigs = indices
+                .iter()
+                .map(|&i| ConsensusSignature::from_bls(&keys[i as usize].sk.sign(sr)))
+                .collect();
+            IndexedAttestationPqDas {
+                attesting_indices: ProgressiveVariableList::new(indices).unwrap(),
+                data,
+                signature: ProgressiveVariableList::new(sigs).unwrap(),
+            }
+        };
+        let att_slashing = AttesterSlashingPqDas {
+            attestation_1: mk_idx(0xaa, vec![0, 1, 2]),
+            attestation_2: mk_idx(0xbb, vec![0, 1, 2]),
+        };
+        let trimmed = trim_attester_slashing_pq_das(&att_slashing, &[1, 2]).unwrap();
+        assert_eq!(trimmed.attestation_1.attesting_indices.to_vec(), vec![1, 2]);
+        assert_eq!(trimmed.attestation_1.signature.len(), 2);
+        let verified_att = AttesterSlashing::PqDas(att_slashing)
+            .validate(&state, &spec)
+            .unwrap();
+        pool.insert_attester_slashing(verified_att);
+
+        // Validator 1 (will be attester-slashed) and validator 3 (clean) voluntary exits.
+        let capella_domain = spec.compute_domain(
+            Domain::VoluntaryExit,
+            spec.capella_fork_version,
+            state.genesis_validators_root(),
+        );
+        for v in [1u64, 3u64] {
+            let msg = VoluntaryExit {
+                epoch: state.current_epoch(),
+                validator_index: v,
+            };
+            let sig =
+                ConsensusSignature::from_bls(&keys[v as usize].sk.sign(msg.signing_root(capella_domain)));
+            let exit = SignedVoluntaryExitPqDas {
+                message: msg,
+                signature: sig,
+            };
+            let verified_exit = exit.validate(&state, &spec).unwrap();
+            pool.insert_voluntary_exit_pq_das(verified_exit);
+        }
+
+        let (ps, ats, exits) = pool.get_slashings_and_exits_pq_das(&state, &spec);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].proposer_index(), 0);
+        assert_eq!(ats.len(), 1);
+        assert_eq!(ats[0].attestation_1.attesting_indices.to_vec(), vec![1, 2]);
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0].message.validator_index, 3);
     }
 }

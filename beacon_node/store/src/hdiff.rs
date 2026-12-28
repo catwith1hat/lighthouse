@@ -12,7 +12,9 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 use superstruct::superstruct;
 use types::state::HistoricalSummary;
-use types::{BeaconState, ChainSpec, Epoch, EthSpec, Hash256, Slot, Validator, ValidatorIzar};
+use types::{
+    BeaconState, ChainSpec, Epoch, EthSpec, Hash256, Slot, Validator, ValidatorIzar, ValidatorPqDas,
+};
 
 static EMPTY_PUBKEY: LazyLock<PublicKeyBytes> = LazyLock::new(PublicKeyBytes::empty);
 
@@ -102,6 +104,7 @@ pub struct HDiffBuffer {
     inactivity_scores: Vec<u64>,
     validators: Vec<Validator>,
     izar: bool,
+    pq_das: bool,
     historical_roots: Vec<Hash256>,
     historical_summaries: Vec<HistoricalSummary>,
 }
@@ -125,7 +128,7 @@ pub struct HDiffBuffer {
 /// Izar record at each changed index. This also represents changes to zero
 /// addresses and thresholds without reserving sentinel values.
 #[superstruct(
-    variants(V0, V1),
+    variants(V0, V1, V2),
     variant_attributes(derive(Debug, PartialEq, Encode, Decode))
 )]
 #[derive(Debug, PartialEq, Encode, Decode)]
@@ -205,6 +208,7 @@ impl HDiffBuffer {
 
         HDiffBuffer {
             izar: beacon_state.fork_name_unchecked().izar_enabled(),
+            pq_das: beacon_state.fork_name_unchecked().pq_das_enabled(),
             state,
             balances,
             inactivity_scores,
@@ -269,7 +273,9 @@ impl HDiff {
             &target.inactivity_scores,
             config,
         )?;
-        let validators_diff = if target.izar {
+        let validators_diff = if target.pq_das {
+            ValidatorsDiff::compute_pq_das(&source.validators, &target.validators, config)?
+        } else if target.izar {
             ValidatorsDiff::compute_izar(&source.validators, &target.validators, config)?
         } else {
             ValidatorsDiff::compute(&source.validators, &target.validators, config)?
@@ -279,6 +285,16 @@ impl HDiff {
         let historical_summaries =
             AppendOnlyDiff::compute(&source.historical_summaries, &target.historical_summaries)?;
 
+        if target.pq_das {
+            return Ok(HDiff::V2(HDiffV2 {
+                state_diff,
+                balances_diff,
+                inactivity_scores_diff,
+                validators_diff,
+                historical_roots,
+                historical_summaries,
+            }));
+        }
         if target.izar {
             return Ok(HDiff::V1(HDiffV1 {
                 state_diff,
@@ -306,7 +322,11 @@ impl HDiff {
         self.inactivity_scores_diff()
             .apply(&mut source.inactivity_scores, config)?;
         source.izar = matches!(self, HDiff::V1(_));
-        if source.izar {
+        source.pq_das = matches!(self, HDiff::V2(_));
+        if source.pq_das {
+            self.validators_diff()
+                .apply_pq_das(&mut source.validators, config)?;
+        } else if source.izar {
             self.validators_diff()
                 .apply_izar(&mut source.validators, config)?;
         } else {
@@ -467,7 +487,58 @@ struct IzarValidatorDiffEntry {
     validator: ValidatorIzar,
 }
 
+#[derive(Encode, Decode)]
+struct PqDasValidatorDiffEntry {
+    index: u64,
+    validator: ValidatorPqDas,
+}
+
 impl ValidatorsDiff {
+    fn compute_pq_das(
+        xs: &[Validator],
+        ys: &[Validator],
+        config: &StoreConfig,
+    ) -> Result<Self, Error> {
+        if xs.len() > ys.len() {
+            return Err(Error::DiffDeletionsNotSupported);
+        }
+        let mut bytes = Vec::new();
+        for (index, validator) in ys.iter().enumerate() {
+            if xs.get(index) != Some(validator) {
+                PqDasValidatorDiffEntry {
+                    index: index as u64,
+                    validator: ValidatorPqDas::from(validator.clone()),
+                }
+                .ssz_append(&mut bytes);
+            }
+        }
+        Ok(Self {
+            bytes: config.compress_bytes(&bytes).map_err(Error::Compression)?,
+        })
+    }
+
+    fn apply_pq_das(&self, xs: &mut Vec<Validator>, config: &StoreConfig) -> Result<(), Error> {
+        let bytes = config
+            .decompress_bytes(&self.bytes)
+            .map_err(Error::Compression)?;
+        let mut previous = None;
+        for chunk in bytes.chunks(<PqDasValidatorDiffEntry as Decode>::ssz_fixed_len()) {
+            let entry = PqDasValidatorDiffEntry::from_ssz_bytes(chunk)
+                .map_err(|_| Error::InvalidValidatorDiff)?;
+            let index = usize::try_from(entry.index).map_err(|_| Error::InvalidValidatorDiff)?;
+            if previous.is_some_and(|last| index <= last) {
+                return Err(Error::InvalidValidatorDiff);
+            }
+            previous = Some(index);
+            if index == xs.len() {
+                xs.push(entry.validator.into_validator());
+            } else {
+                *xs.get_mut(index).ok_or(Error::InvalidValidatorDiff)? =
+                    entry.validator.into_validator();
+            }
+        }
+        Ok(())
+    }
     fn compute_izar(
         xs: &[Validator],
         ys: &[Validator],
@@ -945,6 +1016,64 @@ mod tests {
     }
 
     #[test]
+    fn pq_das_validator_changes_survive_persistence() {
+        use types::{Bytes40, ForkName, MinimalEthSpec as E, VrfRoot};
+        let config = StoreConfig::default();
+        let spec = ForkName::PqDas.make_genesis_spec(E::default_spec());
+        let harness = beacon_chain::test_utils::BeaconChainHarness::builder(E::default())
+            .spec(std::sync::Arc::new(spec.clone()))
+            .deterministic_keypairs(8)
+            .fresh_ephemeral_store()
+            .build();
+        let mut state: BeaconState<E> = harness.get_current_state();
+        assert_eq!(state.fork_name_unchecked(), ForkName::PqDas);
+        let bls_pk = bls::Keypair::random().pk.compress();
+        let mut validator = Validator {
+            pubkey: bls_pk,
+            vrf_root: VrfRoot::ZERO,
+            pq_pubkey: Bytes40::ZERO,
+            pq_activation_epoch: None,
+            effective_balance: 32_000_000_000,
+            ..Validator::default()
+        };
+        state.set_validators_from_iter([validator.clone()]).unwrap();
+        let pre = HDiffBuffer::from_state(state.clone());
+
+        validator.vrf_root = VrfRoot::repeat_byte(0x42);
+        validator.pq_pubkey = Bytes40::repeat_byte(0x11);
+        validator.pq_activation_epoch = Some(Epoch::new(7));
+        let second = Validator {
+            pubkey: bls::Keypair::random().pk.compress(),
+            vrf_root: VrfRoot::repeat_byte(0x99),
+            pq_pubkey: Bytes40::repeat_byte(0x22),
+            pq_activation_epoch: Some(Epoch::new(3)),
+            effective_balance: 64_000_000_000,
+            ..Validator::default()
+        };
+        state
+            .set_validators_from_iter([validator.clone(), second.clone()])
+            .unwrap();
+        let post_root = state.canonical_root().unwrap();
+        let post = HDiffBuffer::from_state(state);
+
+        let encoded = HDiff::compute(&pre, &post, &config).unwrap().as_ssz_bytes();
+        assert_eq!(encoded[0], 2);
+        let diff = HDiff::from_ssz_bytes(&encoded).unwrap();
+        let mut restored = pre;
+        diff.apply(&mut restored, &config).unwrap();
+        assert_eq!(restored, post);
+        let mut rebuilt = restored.as_state::<E>(&spec).unwrap();
+        assert_eq!(rebuilt.canonical_root().unwrap(), post_root);
+        let v0 = rebuilt.validators().get(0).unwrap();
+        assert_eq!(v0.pubkey, validator.pubkey);
+        assert_eq!(v0.vrf_root, validator.vrf_root);
+        assert_eq!(v0.pq_pubkey, validator.pq_pubkey);
+        assert_eq!(v0.pq_activation_epoch, Some(Epoch::new(7)));
+        let v1 = rebuilt.validators().get(1).unwrap();
+        assert_eq!(v1, &second);
+    }
+
+    #[test]
     fn default_storage_strategy() {
         let config = HierarchyConfig::default();
         config.validate().unwrap();
@@ -1107,6 +1236,7 @@ mod tests {
             balances: pre_balances,
             inactivity_scores: pre_inactivity_scores,
             izar: false,
+            pq_das: false,
             validators: pre_validators,
             historical_roots: pre_historical_roots,
             historical_summaries: pre_historical_summaries,
@@ -1116,6 +1246,7 @@ mod tests {
             balances: post_balances,
             inactivity_scores: post_inactivity_scores,
             izar: false,
+            pq_das: false,
             validators: post_validators,
             historical_roots: post_historical_roots,
             historical_summaries: post_historical_summaries,

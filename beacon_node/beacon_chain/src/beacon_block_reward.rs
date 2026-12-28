@@ -303,22 +303,44 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .latest_execution_payload_bid()
             .ok()
             .map(|bid| bid.slot);
+        let pq_parent_slot = state.latest_block_header().slot;
 
         for attestation in block.body().attestations() {
             let data = attestation.data();
             let inclusion_delay = state.slot().safe_sub(data.slot)?.as_u64();
 
             // [Modified in Deneb:EIP7045]
-            let participation_flag_indices = get_attestation_participation_flag_indices(
-                state,
-                data,
-                parent_slot,
-                inclusion_delay,
-                &self.spec,
-            )?;
+            let participation_flag_indices = if state.fork_name_unchecked().pq_das_enabled() {
+                state_processing::per_block_processing::pq_das::get_attestation_participation_flag_indices_pq_das(
+                    state,
+                    data,
+                    inclusion_delay,
+                    pq_parent_slot,
+                    &self.spec,
+                )?
+            } else {
+                get_attestation_participation_flag_indices(
+                    state,
+                    data,
+                    parent_slot,
+                    inclusion_delay,
+                    &self.spec,
+                )?
+            };
 
             let attesting_indices = get_attesting_indices_from_state(state, attestation)?;
             let mut proposer_reward_numerator = 0;
+            let pq_bonus_bps = if state.fork_name_unchecked().pq_das_enabled() {
+                Some(
+                    state_processing::per_block_processing::pq_das::get_pq_reward_bonus_bps(
+                        state,
+                        data.slot.epoch(T::EthSpec::slots_per_epoch()),
+                        &self.spec,
+                    )?,
+                )
+            } else {
+                None
+            };
             for index in attesting_indices {
                 let index = index as usize;
                 let reward = state.get_base_reward(index)?;
@@ -326,6 +348,19 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     state
                         .get_attesting_set(data.target.epoch)?
                         .attester_base_reward(index as u64, reward)?
+                } else if let Some(bonus_bps) = pq_bonus_bps {
+                    let att_epoch = data.slot.epoch(T::EthSpec::slots_per_epoch());
+                    if state
+                        .validators()
+                        .get(index)
+                        .is_some_and(|v| v.is_pq_validator(att_epoch))
+                    {
+                        state_processing::per_block_processing::pq_das::apply_pq_bonus(
+                            reward, bonus_bps,
+                        )?
+                    } else {
+                        reward
+                    }
                 } else {
                     reward
                 };

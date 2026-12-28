@@ -933,6 +933,34 @@ impl HttpJsonRpc {
         Ok(response.into())
     }
 
+    pub async fn new_payload_v5_pq_das<E: EthSpec>(
+        &self,
+        new_payload_request_pq_das: NewPayloadRequestPqDas<'_, E>,
+    ) -> Result<PayloadStatusV1, Error> {
+        let params = json!([
+            JsonExecutionPayload::Gloas(
+                new_payload_request_pq_das
+                    .execution_payload
+                    .clone()
+                    .try_into()?
+            ),
+            new_payload_request_pq_das.versioned_hashes,
+            new_payload_request_pq_das.parent_beacon_block_root,
+            types::ExecutionRequestsRef::PqDas(new_payload_request_pq_das.execution_requests)
+                .get_execution_requests_list(),
+        ]);
+
+        let response: JsonPayloadStatusV1 = self
+            .rpc_request(
+                ENGINE_NEW_PAYLOAD_V5,
+                params,
+                ENGINE_NEW_PAYLOAD_TIMEOUT * self.execution_timeout_multiplier,
+            )
+            .await?;
+
+        Ok(response.into())
+    }
+
     pub async fn new_payload_v5_gloas<E: EthSpec>(
         &self,
         new_payload_request_gloas: NewPayloadRequestGloas<'_, E>,
@@ -1123,6 +1151,18 @@ impl HttpJsonRpc {
                     )
                     .await?;
                 JsonGetPayloadResponse::Izar(response)
+                    .try_into()
+                    .map_err(Error::BadResponse)
+            }
+            ForkName::PqDas => {
+                let response: JsonGetPayloadResponsePqDas<E> = self
+                    .rpc_request(
+                        ENGINE_GET_PAYLOAD_V6,
+                        params,
+                        ENGINE_GET_PAYLOAD_TIMEOUT * self.execution_timeout_multiplier,
+                    )
+                    .await?;
+                JsonGetPayloadResponse::PqDas(response)
                     .try_into()
                     .map_err(Error::BadResponse)
             }
@@ -1488,6 +1528,13 @@ impl HttpJsonRpc {
             NewPayloadRequest::Izar(new_payload_request_izar) => {
                 if engine_capabilities.new_payload_v5 {
                     self.new_payload_v5_izar(new_payload_request_izar).await
+                } else {
+                    Err(Error::RequiredMethodUnsupported("engine_newPayloadV5"))
+                }
+            }
+            NewPayloadRequest::PqDas(new_payload_request_pq_das) => {
+                if engine_capabilities.new_payload_v5 {
+                    self.new_payload_v5_pq_das(new_payload_request_pq_das).await
                 } else {
                     Err(Error::RequiredMethodUnsupported("engine_newPayloadV5"))
                 }

@@ -283,8 +283,8 @@ pub fn build_enr<E: EthSpec>(
     );
 
     // set the "syncnets" field on our ENR
-    // [Modified in Izar] Sync committees are removed: the ENR has no `syncnets` field.
-    if !fork_name.izar_enabled() {
+    // [Modified in Izar/PQ-DAS] Sync committees are removed: the ENR has no `syncnets` field.
+    if !fork_name.izar_enabled() && !fork_name.pq_das_enabled() {
         let bitfield = BitVector::<E::SyncCommitteeSubnetCount>::new();
 
         builder.add_value::<Bytes>(

@@ -10,16 +10,18 @@ use std::io::{Error, ErrorKind};
 use std::sync::Arc;
 use types::{
     AttesterSlashing, AttesterSlashingBase, AttesterSlashingElectra, AttesterSlashingGloas,
-    AttesterSlashingIzar, CellBitmap, DataColumnSidecar, DataColumnSubnetId, EthSpec, ForkContext,
-    ForkName, ForkVersionDecode, Hash256, LightClientFinalityUpdate, LightClientOptimisticUpdate,
-    PartialDataColumn, PartialDataColumnFulu, PartialDataColumnGloas, PartialDataColumnGroupId,
+    AttesterSlashingIzar, AttesterSlashingPqDas, CellBitmap, DataColumnSidecar,
+    DataColumnSubnetId, EthSpec, ForkContext, ForkName, ForkVersionDecode, Hash256,
+    LightClientFinalityUpdate, LightClientOptimisticUpdate, PartialDataColumn,
+    PartialDataColumnFulu, PartialDataColumnGloas, PartialDataColumnGroupId,
     PartialDataColumnHeader, PartialDataColumnSidecarFulu, PartialDataColumnSidecarGloas,
     PayloadAttestationMessage, PayloadAttestationMessageIzar, PayloadAttestationMessagePqDas,
-    ProposerSlashing, ProposerSlashingIzar, SignedAggregateAndProof, SignedAggregateAndProofBase,
-    SignedAggregateAndProofElectra, SignedAggregateAndProofGloas, SignedBeaconBlock,
-    SignedBlsToExecutionChange, SignedContributionAndProof, SignedExecutionPayloadBid,
-    SignedExecutionPayloadBidIzar, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedProposerPreferencesIzar, SignedProposerPreferencesPqDas, SignedVoluntaryExit,
+    ProposerSlashing, ProposerSlashingIzar, ProposerSlashingPqDas, SignedAggregateAndProof,
+    SignedAggregateAndProofBase, SignedAggregateAndProofElectra, SignedAggregateAndProofGloas,
+    SignedBeaconBlock, SignedBlsToExecutionChange, SignedContributionAndProof,
+    SignedExecutionPayloadBid, SignedExecutionPayloadBidIzar, SignedExecutionPayloadBidPqDas,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedProposerPreferencesIzar,
+    SignedProposerPreferencesPqDas, SignedVoluntaryExit, SignedVoluntaryExitPqDas,
     SingleAttestation, SingleAttestationIzar, SingleAttestationPqDas, SubnetId,
     SyncCommitteeMessage, SyncSubnetId, execution::SignedExecutionProofEnvelope,
 };
@@ -41,11 +43,15 @@ pub enum PubsubMessage<E: EthSpec> {
     AttestationPqDas(Box<(SubnetId, SingleAttestationPqDas)>),
     /// Gossipsub message providing notification of a voluntary exit.
     VoluntaryExit(Box<SignedVoluntaryExit>),
+    /// Gossipsub message providing notification of a `pq_das` dual-mode voluntary exit.
+    VoluntaryExitPqDas(Box<SignedVoluntaryExitPqDas>),
     /// Gossipsub message providing notification of a new proposer slashing.
     ProposerSlashing(Box<ProposerSlashing>),
     /// Gossipsub message providing notification of a new proposer slashing, of two headers with
     /// XMSS signatures. From Izar on.
     ProposerSlashingIzar(Box<ProposerSlashingIzar>),
+    /// Gossipsub message providing notification of a `pq_das` dual-mode proposer slashing.
+    ProposerSlashingPqDas(Box<ProposerSlashingPqDas>),
     /// Gossipsub message providing notification of a new attester slashing.
     AttesterSlashing(Box<AttesterSlashing<E>>),
     /// Gossipsub message providing notification of partially aggregated sync committee signatures.
@@ -68,6 +74,8 @@ pub enum PubsubMessage<E: EthSpec> {
     /// Gossipsub message providing notification of an execution payload bid with the XMSS
     /// signature of its builder. From Izar on.
     ExecutionPayloadBidIzar(Box<SignedExecutionPayloadBidIzar<E>>),
+    /// Gossipsub message providing notification of a `pq_das` dual-mode execution payload bid.
+    ExecutionPayloadBidPqDas(Box<SignedExecutionPayloadBidPqDas<E>>),
     /// Gossipsub message providing notification of signed proposer preferences.
     ProposerPreferences(Arc<SignedProposerPreferences>),
     /// Gossipsub message providing notification of proposer preferences with an XMSS signature.
@@ -278,6 +286,7 @@ impl<E: EthSpec> PubsubMessage<E> {
             ),
             PubsubMessage::ExecutionPayloadBid(bid) => fork_context.context_bytes(bid.epoch()),
             PubsubMessage::ExecutionPayloadBidIzar(bid) => fork_context.context_bytes(bid.epoch()),
+            PubsubMessage::ExecutionPayloadBidPqDas(bid) => fork_context.context_bytes(bid.epoch()),
             _ => fork_context.current_fork_digest(),
         };
         vec![GossipTopic::new(self.kind(), encoding, fork_digest)]
@@ -300,10 +309,12 @@ impl<E: EthSpec> PubsubMessage<E> {
             PubsubMessage::AttestationPqDas(attestation_data) => {
                 GossipKind::Attestation(attestation_data.0)
             }
-            PubsubMessage::VoluntaryExit(_) => GossipKind::VoluntaryExit,
-            PubsubMessage::ProposerSlashing(_) | PubsubMessage::ProposerSlashingIzar(_) => {
-                GossipKind::ProposerSlashing
+            PubsubMessage::VoluntaryExit(_) | PubsubMessage::VoluntaryExitPqDas(_) => {
+                GossipKind::VoluntaryExit
             }
+            PubsubMessage::ProposerSlashing(_)
+            | PubsubMessage::ProposerSlashingIzar(_)
+            | PubsubMessage::ProposerSlashingPqDas(_) => GossipKind::ProposerSlashing,
             PubsubMessage::AttesterSlashing(_) => GossipKind::AttesterSlashing,
             PubsubMessage::SignedContributionAndProof(_) => GossipKind::SignedContributionAndProof,
             PubsubMessage::SyncCommitteeMessage(data) => GossipKind::SyncCommitteeMessage(data.0),
@@ -312,9 +323,9 @@ impl<E: EthSpec> PubsubMessage<E> {
             PubsubMessage::PayloadAttestation(_)
             | PubsubMessage::PayloadAttestationIzar(_)
             | PubsubMessage::PayloadAttestationPqDas(_) => GossipKind::PayloadAttestation,
-            PubsubMessage::ExecutionPayloadBid(_) | PubsubMessage::ExecutionPayloadBidIzar(_) => {
-                GossipKind::ExecutionPayloadBid
-            }
+            PubsubMessage::ExecutionPayloadBid(_)
+            | PubsubMessage::ExecutionPayloadBidIzar(_)
+            | PubsubMessage::ExecutionPayloadBidPqDas(_) => GossipKind::ExecutionPayloadBid,
             PubsubMessage::ProposerPreferences(_)
             | PubsubMessage::ProposerPreferencesIzar(_)
             | PubsubMessage::ProposerPreferencesPqDas(_) => GossipKind::ProposerPreferences,
@@ -496,11 +507,23 @@ impl<E: EthSpec> PubsubMessage<E> {
                         }
                     }
                     GossipKind::VoluntaryExit => {
+                        if pq_das_enabled {
+                            let voluntary_exit = SignedVoluntaryExitPqDas::from_ssz_bytes(data)
+                                .map_err(|e| format!("{:?}", e))?;
+                            return Ok(PubsubMessage::VoluntaryExitPqDas(Box::new(voluntary_exit)));
+                        }
                         let voluntary_exit = SignedVoluntaryExit::from_ssz_bytes(data)
                             .map_err(|e| format!("{:?}", e))?;
                         Ok(PubsubMessage::VoluntaryExit(Box::new(voluntary_exit)))
                     }
                     GossipKind::ProposerSlashing => {
+                        if pq_das_enabled {
+                            let proposer_slashing = ProposerSlashingPqDas::from_ssz_bytes(data)
+                                .map_err(|e| format!("{:?}", e))?;
+                            return Ok(PubsubMessage::ProposerSlashingPqDas(Box::new(
+                                proposer_slashing,
+                            )));
+                        }
                         if izar_enabled {
                             let proposer_slashing = ProposerSlashingIzar::from_ssz_bytes(data)
                                 .map_err(|e| format!("{:?}", e))?;
@@ -517,10 +540,15 @@ impl<E: EthSpec> PubsubMessage<E> {
                             .get_fork_from_context_bytes(gossip_topic.fork_digest)
                         {
                             Some(&fork_name) => {
+                                if fork_name.pq_das_enabled() {
+                                    AttesterSlashing::PqDas(
+                                        AttesterSlashingPqDas::from_ssz_bytes(data)
+                                            .map_err(|e| format!("{:?}", e))?,
+                                    )
                                 // [Modified in Izar] Each attesting index has an XMSS signature
                                 // of its own. No SSZ type bounds their number: the limit of
                                 // the topic is checked after decoding.
-                                if fork_name.izar_enabled() {
+                                } else if fork_name.izar_enabled() {
                                     AttesterSlashing::Izar(
                                         AttesterSlashingIzar::from_ssz_bytes(data)
                                             .map_err(|e| format!("{:?}", e))?,
@@ -607,6 +635,16 @@ impl<E: EthSpec> PubsubMessage<E> {
                                     gossip_topic.fork_digest
                                 )
                             })?;
+                        if fork_name.pq_das_enabled() {
+                            let execution_payload_bid =
+                                SignedExecutionPayloadBidPqDas::from_ssz_bytes_by_fork(
+                                    data, fork_name,
+                                )
+                                .map_err(|e| format!("{:?}", e))?;
+                            return Ok(PubsubMessage::ExecutionPayloadBidPqDas(Box::new(
+                                execution_payload_bid,
+                            )));
+                        }
                         if fork_name.izar_enabled() {
                             let execution_payload_bid =
                                 SignedExecutionPayloadBidIzar::from_ssz_bytes_by_fork(
@@ -738,8 +776,10 @@ impl<E: EthSpec> PubsubMessage<E> {
             PubsubMessage::DataColumnSidecar(data) => data.1.as_ssz_bytes(),
             PubsubMessage::AggregateAndProofAttestation(data) => data.as_ssz_bytes(),
             PubsubMessage::VoluntaryExit(data) => data.as_ssz_bytes(),
+            PubsubMessage::VoluntaryExitPqDas(data) => data.as_ssz_bytes(),
             PubsubMessage::ProposerSlashing(data) => data.as_ssz_bytes(),
             PubsubMessage::ProposerSlashingIzar(data) => data.as_ssz_bytes(),
+            PubsubMessage::ProposerSlashingPqDas(data) => data.as_ssz_bytes(),
             PubsubMessage::AttesterSlashing(data) => data.as_ssz_bytes(),
             PubsubMessage::Attestation(data) => data.1.as_ssz_bytes(),
             PubsubMessage::AttestationIzar(data) => data.1.as_ssz_bytes(),
@@ -753,6 +793,7 @@ impl<E: EthSpec> PubsubMessage<E> {
             PubsubMessage::PayloadAttestationPqDas(data) => data.as_ssz_bytes(),
             PubsubMessage::ExecutionPayloadBid(data) => data.as_ssz_bytes(),
             PubsubMessage::ExecutionPayloadBidIzar(data) => data.as_ssz_bytes(),
+            PubsubMessage::ExecutionPayloadBidPqDas(data) => data.as_ssz_bytes(),
             PubsubMessage::ProposerPreferences(data) => data.as_ssz_bytes(),
             PubsubMessage::ProposerPreferencesIzar(data) => data.as_ssz_bytes(),
             PubsubMessage::ProposerPreferencesPqDas(data) => data.as_ssz_bytes(),
@@ -874,8 +915,12 @@ impl<E: EthSpec> std::fmt::Display for PubsubMessage<E> {
                 "SingleAttestation: subnet_id: {}, attestation_slot: {}, committee_index: {:?}, attester_index: {:?}",
                 *data.0, data.1.data.slot, data.1.committee_index, data.1.attester_index,
             ),
-            PubsubMessage::VoluntaryExit(_data) => write!(f, "Voluntary Exit"),
-            PubsubMessage::ProposerSlashing(_) | PubsubMessage::ProposerSlashingIzar(_) => {
+            PubsubMessage::VoluntaryExit(_) | PubsubMessage::VoluntaryExitPqDas(_) => {
+                write!(f, "Voluntary Exit")
+            }
+            PubsubMessage::ProposerSlashing(_)
+            | PubsubMessage::ProposerSlashingIzar(_)
+            | PubsubMessage::ProposerSlashingPqDas(_) => {
                 write!(f, "Proposer Slashing")
             }
             PubsubMessage::AttesterSlashing(_data) => write!(f, "Attester Slashing"),
@@ -938,6 +983,13 @@ impl<E: EthSpec> std::fmt::Display for PubsubMessage<E> {
                 )
             }
             PubsubMessage::ExecutionPayloadBidIzar(data) => {
+                write!(
+                    f,
+                    "Execution payload bid: slot: {:?} value: {:?}",
+                    data.message.slot, data.message.value
+                )
+            }
+            PubsubMessage::ExecutionPayloadBidPqDas(data) => {
                 write!(
                     f,
                     "Execution payload bid: slot: {:?} value: {:?}",
@@ -1314,13 +1366,52 @@ mod tests {
                     payload_present: true,
                     blob_data_available: false,
                 },
-                signature: sig_bls,
+                signature: sig_bls.clone(),
             })),
             PubsubMessage::<E>::ProposerPreferencesPqDas(Arc::new(
                 SignedProposerPreferencesPqDas {
                     message: types::ProposerPreferences::default(),
-                    signature: sig_xmss,
+                    signature: sig_xmss.clone(),
                 },
+            )),
+            PubsubMessage::<E>::ProposerSlashingPqDas(Box::new(ProposerSlashingPqDas {
+                signed_header_1: types::SignedBeaconBlockHeaderPqDas {
+                    message: types::BeaconBlockHeader::empty(),
+                    signature: sig_bls.clone(),
+                },
+                signed_header_2: types::SignedBeaconBlockHeaderPqDas {
+                    message: types::BeaconBlockHeader::empty(),
+                    signature: sig_xmss.clone(),
+                },
+            })),
+            PubsubMessage::<E>::AttesterSlashing(Box::new(AttesterSlashing::PqDas(
+                AttesterSlashingPqDas {
+                    attestation_1: types::IndexedAttestationPqDas {
+                        attesting_indices: ssz_types::ProgressiveVariableList::new(vec![1])
+                            .unwrap(),
+                        data: AttestationData::default(),
+                        signature: ssz_types::ProgressiveVariableList::new(vec![sig_bls.clone()])
+                            .unwrap(),
+                    },
+                    attestation_2: types::IndexedAttestationPqDas {
+                        attesting_indices: ssz_types::ProgressiveVariableList::new(vec![1])
+                            .unwrap(),
+                        data: AttestationData::default(),
+                        signature: ssz_types::ProgressiveVariableList::new(vec![sig_xmss.clone()])
+                            .unwrap(),
+                    },
+                },
+            ))),
+            PubsubMessage::<E>::ExecutionPayloadBidPqDas(Box::new(
+                SignedExecutionPayloadBidPqDas::empty(),
+            )),
+            PubsubMessage::<E>::ExecutionPayload(Box::new(
+                SignedExecutionPayloadEnvelope::PqDas(
+                    types::SignedExecutionPayloadEnvelopePqDas {
+                        message: types::ExecutionPayloadEnvelopePqDas::empty(),
+                        signature: sig_xmss.clone(),
+                    },
+                ),
             )),
         ];
 
@@ -1366,12 +1457,12 @@ mod tests {
         );
 
         // VoluntaryExit and BlsToExecutionChange remain live at PqDas.
-        let exit = SignedVoluntaryExit {
+        let exit = SignedVoluntaryExitPqDas {
             message: VoluntaryExit {
                 epoch: Epoch::new(0),
                 validator_index: 0,
             },
-            signature: Signature::empty(),
+            signature: sig_bls,
         };
         let exit_topic = GossipTopic::new(
             GossipKind::VoluntaryExit,
@@ -1384,7 +1475,7 @@ mod tests {
                 &exit.as_ssz_bytes(),
                 &fork_context
             ),
-            Ok(PubsubMessage::VoluntaryExit(Box::new(exit)))
+            Ok(PubsubMessage::VoluntaryExitPqDas(Box::new(exit)))
         );
         let btec = SignedBlsToExecutionChange {
             message: types::BlsToExecutionChange {

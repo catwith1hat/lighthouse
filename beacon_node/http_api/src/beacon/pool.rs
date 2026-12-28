@@ -203,8 +203,12 @@ pub fn get_beacon_pool_voluntary_exits<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>, chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P1, move || {
-                    let attestations = chain.op_pool.get_all_voluntary_exits();
-                    Ok(GenericResponse::from(attestations))
+                    let exits = if utils::pq_das_enabled_now(&chain) {
+                        AnyVoluntaryExits::PqDas(chain.op_pool.get_all_voluntary_exits_pq_das())
+                    } else {
+                        AnyVoluntaryExits::Bls(chain.op_pool.get_all_voluntary_exits())
+                    };
+                    Ok(GenericResponse::from(exits))
                 })
             },
         )
@@ -225,11 +229,46 @@ pub fn post_beacon_pool_voluntary_exits<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
-             exit: SignedVoluntaryExit,
+             value: serde_json::Value,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
+                    if utils::pq_das_enabled_now(&chain) {
+                        let exit: types::SignedVoluntaryExitPqDas =
+                            serde_json::from_value(value).map_err(|e| {
+                                warp_utils::reject::custom_bad_request(format!(
+                                    "invalid pq_das voluntary exit JSON: {e}"
+                                ))
+                            })?;
+                        let outcome = chain
+                            .verify_voluntary_exit_pq_das_for_gossip(exit.clone())
+                            .map_err(|e| {
+                                warp_utils::reject::object_invalid(format!(
+                                    "gossip verification failed: {:?}",
+                                    e
+                                ))
+                            })?;
+                        chain
+                            .validator_monitor
+                            .read()
+                            .register_api_voluntary_exit(&exit.message);
+                        if let ObservationOutcome::New(exit) = outcome {
+                            utils::publish_pubsub_message(
+                                &network_tx,
+                                PubsubMessage::VoluntaryExitPqDas(Box::new(
+                                    exit.clone().into_inner(),
+                                )),
+                            )?;
+                            chain.import_voluntary_exit_pq_das(exit);
+                        }
+                        return Ok(());
+                    }
                     // From Izar on a voluntary exit is an execution request.
                     utils::reject_if_removed_in_izar_now(&chain, "signed voluntary exits")?;
+                    let exit: SignedVoluntaryExit = serde_json::from_value(value).map_err(|e| {
+                        warp_utils::reject::custom_bad_request(format!(
+                            "invalid voluntary exit JSON: {e}"
+                        ))
+                    })?;
                     let outcome = chain
                         .verify_voluntary_exit_for_gossip(exit.clone())
                         .map_err(|e| {
@@ -261,6 +300,13 @@ pub fn post_beacon_pool_voluntary_exits<T: BeaconChainTypes>(
         .boxed()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum AnyVoluntaryExits {
+    Bls(Vec<SignedVoluntaryExit>),
+    PqDas(Vec<types::SignedVoluntaryExitPqDas>),
+}
+
 /// A proposer slashing as the pool endpoints take it: with the BLS signatures of its headers,
 /// or with their XMSS signatures from Izar on. The two differ in the length of the signatures.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,6 +322,7 @@ enum AnyProposerSlashing {
 enum AnyProposerSlashings {
     Bls(Vec<ProposerSlashing>),
     Izar(Vec<ProposerSlashingIzar>),
+    PqDas(Vec<types::ProposerSlashingPqDas>),
 }
 
 /// GET beacon/pool/proposer_slashings
@@ -289,7 +336,11 @@ pub fn get_beacon_pool_proposer_slashings<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>, chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P1, move || {
-                    let slashings = if utils::izar_enabled_now(&chain) {
+                    let slashings = if utils::pq_das_enabled_now(&chain) {
+                        AnyProposerSlashings::PqDas(
+                            chain.op_pool.get_all_proposer_slashings_pq_das(),
+                        )
+                    } else if utils::izar_enabled_now(&chain) {
                         AnyProposerSlashings::Izar(chain.op_pool.get_all_proposer_slashings_izar())
                     } else {
                         AnyProposerSlashings::Bls(chain.op_pool.get_all_proposer_slashings())
@@ -315,9 +366,24 @@ pub fn post_beacon_pool_proposer_slashings<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
-             slashing: AnyProposerSlashing,
+             value: serde_json::Value,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
+                    if utils::pq_das_enabled_now(&chain) {
+                        let slashing: types::ProposerSlashingPqDas =
+                            serde_json::from_value(value).map_err(|e| {
+                                warp_utils::reject::custom_bad_request(format!(
+                                    "invalid pq_das proposer slashing JSON: {e}"
+                                ))
+                            })?;
+                        return post_proposer_slashing_pq_das(&chain, slashing, &network_tx);
+                    }
+                    let slashing: AnyProposerSlashing =
+                        serde_json::from_value(value).map_err(|e| {
+                            warp_utils::reject::custom_bad_request(format!(
+                                "invalid proposer slashing JSON: {e}"
+                            ))
+                        })?;
                     // The chain refuses a slashing whose signatures are not those of the fork
                     // at the current slot.
                     let slashing = match slashing {
@@ -385,6 +451,35 @@ fn post_proposer_slashing_izar<T: BeaconChainTypes>(
         )?;
 
         chain.import_proposer_slashing_izar(slashing);
+    }
+
+    Ok(())
+}
+
+/// Verifies a `pq_das` dual-mode proposer slashing, publishes it, and adds it to the op pool.
+fn post_proposer_slashing_pq_das<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    slashing: types::ProposerSlashingPqDas,
+    network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
+) -> Result<(), warp::Rejection> {
+    let outcome = chain
+        .verify_proposer_slashing_pq_das_for_gossip(slashing.clone())
+        .map_err(|e| {
+            warp_utils::reject::object_invalid(format!("gossip verification failed: {:?}", e))
+        })?;
+
+    chain
+        .validator_monitor
+        .read()
+        .register_api_proposer_slashing_pq_das(&slashing);
+
+    if let ObservationOutcome::New(slashing) = outcome {
+        utils::publish_pubsub_message(
+            network_tx,
+            PubsubMessage::ProposerSlashingPqDas(Box::new(slashing.clone().into_inner())),
+        )?;
+
+        chain.import_proposer_slashing_pq_das(slashing);
     }
 
     Ok(())

@@ -31,7 +31,8 @@ use types::{
     Blob, ChainSpec, EthSpec, ExecutionBlockHash, ExecutionPayload, ExecutionPayloadBellatrix,
     ExecutionPayloadCapella, ExecutionPayloadDeneb, ExecutionPayloadElectra, ExecutionPayloadFulu,
     ExecutionPayloadGloas, ExecutionPayloadHeader, ExecutionPayloadHeze, ExecutionPayloadIzar,
-    ExecutionRequests, ExecutionRequestsRef, ForkName, Hash256, KzgProofs, Transaction,
+    ExecutionPayloadPqDas, ExecutionRequests, ExecutionRequestsRef, ForkName, Hash256, KzgProofs,
+    Transaction,
     Transactions, Uint256,
 };
 
@@ -172,6 +173,7 @@ pub struct ExecutionBlockGenerator<E: EthSpec> {
     pub amsterdam_time: Option<u64>, // gloas
     pub heze_time: Option<u64>,      // heze
     pub izar_time: Option<u64>,      // izar
+    pub pq_das_time: Option<u64>,    // pq_das
     /*
      * deneb stuff
      */
@@ -208,6 +210,7 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
         amsterdam_time: Option<u64>,
         heze_time: Option<u64>,
         izar_time: Option<u64>,
+        pq_das_time: Option<u64>,
         kzg: Option<Arc<Kzg>>,
     ) -> Self {
         let mut generator = Self {
@@ -229,6 +232,7 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
             amsterdam_time,
             heze_time,
             izar_time,
+            pq_das_time,
             blobs_bundles: <_>::default(),
             blob_cells: <_>::default(),
             kzg,
@@ -282,6 +286,7 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
 
     pub fn get_fork_at_timestamp(&self, timestamp: u64) -> ForkName {
         let forks = [
+            (self.pq_das_time, ForkName::PqDas),
             (self.izar_time, ForkName::Izar),
             (self.heze_time, ForkName::Heze),
             (self.amsterdam_time, ForkName::Gloas),
@@ -888,6 +893,28 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
                     block_access_list: ProgressiveVariableList::empty(),
                     slot_number: pa.slot_number.into(),
                 }),
+                ForkName::PqDas => ExecutionPayload::PqDas(ExecutionPayloadPqDas {
+                    parent_hash: head_block_hash,
+                    fee_recipient: pa.suggested_fee_recipient,
+                    receipts_root: Hash256::repeat_byte(42),
+                    state_root: Hash256::repeat_byte(43),
+                    logs_bloom: vec![0; 256].try_into().unwrap(),
+                    prev_randao: pa.prev_randao,
+                    block_number: parent.block_number() + 1,
+                    gas_limit: DEFAULT_GAS_LIMIT,
+                    gas_used: GAS_USED,
+                    timestamp: pa.timestamp,
+                    extra_data: "block gen was here".as_bytes().to_vec().try_into().unwrap(),
+                    base_fee_per_gas: Uint256::from(1u64),
+                    block_hash: ExecutionBlockHash::zero(),
+                    transactions: ProgressiveVariableList::empty(),
+                    withdrawals: ProgressiveVariableList::new(pa.withdrawals.clone())
+                        .map_err(|e| format!("invalid withdrawals: {e:?}"))?,
+                    blob_gas_used: 0,
+                    excess_blob_gas: 0,
+                    block_access_list: ProgressiveVariableList::empty(),
+                    slot_number: pa.slot_number.into(),
+                }),
                 _ => unreachable!(),
             },
         };
@@ -947,7 +974,9 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
 
         let block_hash = if let PayloadAttributes::V4(attributes) = attributes {
             let default_execution_requests =
-                if matches!(execution_payload, ExecutionPayload::Izar(_)) {
+                if matches!(execution_payload, ExecutionPayload::PqDas(_)) {
+                    ExecutionRequests::PqDas(Default::default())
+                } else if matches!(execution_payload, ExecutionPayload::Izar(_)) {
                     ExecutionRequests::Izar(Default::default())
                 } else {
                     ExecutionRequests::Gloas(Default::default())

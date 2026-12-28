@@ -1434,8 +1434,10 @@ impl<E: EthSpec> Network<E> {
 
     /// Sends a METADATA request to a peer.
     fn send_meta_data_request(&mut self, peer_id: PeerId) {
-        let event = if self.fork_context.current_fork_name().izar_enabled() {
-            // [New in Izar] The `MetaData` has no `syncnets` field
+        let event = if self.fork_context.current_fork_name().izar_enabled()
+            || self.fork_context.current_fork_name().pq_das_enabled()
+        {
+            // [New in Izar/PQ-DAS] The `MetaData` has no `syncnets` field
             RequestType::MetaData(MetadataRequest::new_v4())
         } else if self.fork_context.spec.is_peer_das_scheduled() {
             // Nodes with higher custody will probably start advertising it

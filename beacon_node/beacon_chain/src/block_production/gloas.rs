@@ -183,6 +183,25 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
         let randao_reveal = randao_reveal.into();
         let fork_name = self.spec.fork_name_at_slot::<T::EthSpec>(produce_at_slot);
+        if fork_name.pq_das_enabled() {
+            let randao_reveal = match randao_reveal {
+                types::RandaoReveal::Signature(sig) => types::RandaoRevealPqDas::from_bls(&sig),
+                types::RandaoReveal::VrfProof(proof) => types::RandaoRevealPqDas::from_vrf(&proof),
+            };
+            return self
+                .produce_block_on_state_pq_das(
+                    state,
+                    state_root_opt,
+                    parent_root,
+                    parent_payload_status,
+                    parent_envelope,
+                    produce_at_slot,
+                    randao_reveal,
+                    graffiti_settings,
+                    verification,
+                )
+                .await;
+        }
         if fork_name.izar_enabled() {
             let randao_reveal = randao_reveal
                 .into_vrf_proof()

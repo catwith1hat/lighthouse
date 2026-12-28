@@ -3,8 +3,8 @@ use ssz_types::ProgressiveVariableList;
 use state_processing::per_block_processing::get_slashable_indices_modular;
 use std::collections::{HashMap, HashSet};
 use types::{
-    AttesterSlashing, AttesterSlashingIzar, AttesterSlashingRef, BeaconState, EthSpec,
-    IndexedAttestationIzar,
+    AttesterSlashing, AttesterSlashingIzar, AttesterSlashingPqDas, AttesterSlashingRef,
+    BeaconState, EthSpec, IndexedAttestationIzar, IndexedAttestationPqDas,
 };
 
 /// Why an Izar attester slashing could not be trimmed to a set of validator indices.
@@ -104,6 +104,79 @@ fn trim_indexed_attestation_izar<E: EthSpec>(
     }
 
     Ok(IndexedAttestationIzar {
+        attesting_indices: ProgressiveVariableList::new(kept_indices)?,
+        data: attestation.data.clone(),
+        signature: ProgressiveVariableList::new(kept_signatures)?,
+    })
+}
+
+/// Mirror of [`split_shared_indices`] for `pq_das` attester slashings.
+pub fn split_shared_indices_pq_das<E: EthSpec>(
+    slashing: &AttesterSlashingPqDas<E>,
+    max_indices_per_slashing: usize,
+    mut keep: impl FnMut(u64) -> bool,
+) -> Vec<Vec<u64>> {
+    if max_indices_per_slashing == 0 {
+        return vec![];
+    }
+    let indices_2 = slashing
+        .attestation_2
+        .attesting_indices
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    let shared_indices = slashing
+        .attestation_1
+        .attesting_indices
+        .iter()
+        .copied()
+        .filter(|index| indices_2.contains(index) && keep(*index))
+        .collect::<Vec<_>>();
+
+    shared_indices
+        .chunks(max_indices_per_slashing)
+        .map(<[u64]>::to_vec)
+        .collect()
+}
+
+/// Mirror of [`trim_attester_slashing_izar`] for `pq_das` attester slashings.
+pub fn trim_attester_slashing_pq_das<E: EthSpec>(
+    slashing: &AttesterSlashingPqDas<E>,
+    indices: &[u64],
+) -> Result<AttesterSlashingPqDas<E>, TrimAttesterSlashingError> {
+    let indices = indices.iter().copied().collect::<HashSet<_>>();
+
+    Ok(AttesterSlashingPqDas {
+        attestation_1: trim_indexed_attestation_pq_das(&slashing.attestation_1, &indices)?,
+        attestation_2: trim_indexed_attestation_pq_das(&slashing.attestation_2, &indices)?,
+    })
+}
+
+fn trim_indexed_attestation_pq_das<E: EthSpec>(
+    attestation: &IndexedAttestationPqDas<E>,
+    indices: &HashSet<u64>,
+) -> Result<IndexedAttestationPqDas<E>, TrimAttesterSlashingError> {
+    if attestation.signature.len() != attestation.attesting_indices.len() {
+        return Err(TrimAttesterSlashingError::SignatureCountMismatch);
+    }
+
+    let mut kept_indices = Vec::with_capacity(indices.len());
+    let mut kept_signatures = Vec::with_capacity(indices.len());
+    for (index, signature) in attestation
+        .attesting_indices
+        .iter()
+        .zip(attestation.signature.iter())
+    {
+        if indices.contains(index) {
+            kept_indices.push(*index);
+            kept_signatures.push(signature.clone());
+        }
+    }
+    if kept_indices.len() != indices.len() {
+        return Err(TrimAttesterSlashingError::IndexNotShared);
+    }
+
+    Ok(IndexedAttestationPqDas {
         attesting_indices: ProgressiveVariableList::new(kept_indices)?,
         data: attestation.data.clone(),
         signature: ProgressiveVariableList::new(kept_signatures)?,

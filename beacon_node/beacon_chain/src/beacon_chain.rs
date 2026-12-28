@@ -473,11 +473,17 @@ pub struct BeaconChain<T: BeaconChainTypes> {
     pub pending_payload_envelopes: RwLock<PendingPayloadEnvelopes<T::EthSpec>>,
     /// Maintains a record of which validators have submitted voluntary exits.
     pub observed_voluntary_exits: Mutex<ObservedOperations<SignedVoluntaryExit, T::EthSpec>>,
+    /// Maintains a record of which validators have submitted `pq_das` voluntary exits.
+    pub observed_voluntary_exits_pq_das:
+        Mutex<ObservedOperations<types::SignedVoluntaryExitPqDas, T::EthSpec>>,
     /// Maintains a record of which validators we've seen proposer slashings for.
     pub observed_proposer_slashings: Mutex<ObservedOperations<ProposerSlashing, T::EthSpec>>,
     /// Maintains a record of which validators we've seen proposer slashings of the Izar fork for.
     pub observed_proposer_slashings_izar:
         Mutex<ObservedOperations<ProposerSlashingIzar, T::EthSpec>>,
+    /// Maintains a record of which validators we've seen `pq_das` proposer slashings for.
+    pub observed_proposer_slashings_pq_das:
+        Mutex<ObservedOperations<types::ProposerSlashingPqDas, T::EthSpec>>,
     /// Maintains a record of which validators we've seen attester slashings for.
     pub observed_attester_slashings:
         Mutex<ObservedOperations<AttesterSlashing<T::EthSpec>, T::EthSpec>>,
@@ -617,17 +623,27 @@ fn gloas_parent_payload_status(
     })
 }
 
-/// Checks that a slashing carries the signatures of the scheme that the fork of `state` uses:
-/// XMSS signatures (`is_izar_slashing`) from Izar on, BLS signatures before.
-///
-/// A slashing of the other scheme is not valid in a block of the fork, and its encoding is not
-/// that of the fork's gossip topic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlashingForkScheme {
+    Bls,
+    Izar,
+    PqDas,
+}
+
+/// Checks that a slashing carries the signatures of the scheme that the fork of `state` uses.
 fn verify_slashing_signature_scheme<E: EthSpec>(
     state: &BeaconState<E>,
-    is_izar_slashing: bool,
+    scheme: SlashingForkScheme,
 ) -> Result<(), Error> {
     let fork_name = state.fork_name_unchecked();
-    if fork_name.izar_enabled() != is_izar_slashing {
+    let expected = if fork_name.pq_das_enabled() {
+        SlashingForkScheme::PqDas
+    } else if fork_name.izar_enabled() {
+        SlashingForkScheme::Izar
+    } else {
+        SlashingForkScheme::Bls
+    };
+    if expected != scheme {
         return Err(Error::SlashingInconsistentWithFork(fork_name));
     }
     Ok(())
@@ -3216,13 +3232,56 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         self.op_pool.insert_voluntary_exit(exit)
     }
 
+    /// Verify a `pq_das` dual-mode voluntary exit before gossip propagation.
+    pub fn verify_voluntary_exit_pq_das_for_gossip(
+        &self,
+        exit: types::SignedVoluntaryExitPqDas,
+    ) -> Result<ObservationOutcome<types::SignedVoluntaryExitPqDas, T::EthSpec>, Error> {
+        let head_snapshot = self.head().snapshot;
+        let head_state = &head_snapshot.beacon_state;
+        let wall_clock_epoch = self
+            .slot_clock
+            .now_with_future_tolerance(self.spec.maximum_gossip_clock_disparity())
+            .ok_or(Error::UnableToReadSlot)?
+            .epoch(T::EthSpec::slots_per_epoch());
+
+        let validator_index = exit.message.validator_index;
+        if exit.message.epoch > wall_clock_epoch {
+            return Err(ExitValidationError::invalid(ExitInvalid::FutureEpoch {
+                state: wall_clock_epoch,
+                exit: exit.message.epoch,
+            })
+            .into());
+        }
+        if let Some(validator) = head_state.validators().get(validator_index as usize)
+            && validator.exit_epoch != self.spec.far_future_epoch
+        {
+            return Err(
+                ExitValidationError::invalid(ExitInvalid::AlreadyExited(validator_index)).into(),
+            );
+        }
+
+        Ok(self
+            .observed_voluntary_exits_pq_das
+            .lock()
+            .verify_and_observe_at(exit, wall_clock_epoch, head_state, &self.spec)?)
+    }
+
+    /// Accept a pre-verified `pq_das` exit and queue it for block inclusion.
+    pub fn import_voluntary_exit_pq_das(
+        &self,
+        exit: SigVerifiedOp<types::SignedVoluntaryExitPqDas, T::EthSpec>,
+    ) {
+        self.op_pool.insert_voluntary_exit_pq_das(exit)
+    }
+
     /// Verify a proposer slashing before allowing it to propagate on the gossip network.
     pub fn verify_proposer_slashing_for_gossip(
         &self,
         proposer_slashing: ProposerSlashing,
     ) -> Result<ObservationOutcome<ProposerSlashing, T::EthSpec>, Error> {
         let wall_clock_state = self.wall_clock_state()?;
-        verify_slashing_signature_scheme(&wall_clock_state, false)?;
+        verify_slashing_signature_scheme(&wall_clock_state, SlashingForkScheme::Bls)?;
 
         Ok(self.observed_proposer_slashings.lock().verify_and_observe(
             proposer_slashing,
@@ -3241,10 +3300,24 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         proposer_slashing: ProposerSlashingIzar,
     ) -> Result<ObservationOutcome<ProposerSlashingIzar, T::EthSpec>, Error> {
         let wall_clock_state = self.wall_clock_state()?;
-        verify_slashing_signature_scheme(&wall_clock_state, true)?;
+        verify_slashing_signature_scheme(&wall_clock_state, SlashingForkScheme::Izar)?;
 
         Ok(self
             .observed_proposer_slashings_izar
+            .lock()
+            .verify_and_observe(proposer_slashing, &wall_clock_state, &self.spec)?)
+    }
+
+    /// Verify a `pq_das` dual-mode proposer slashing before gossip propagation.
+    pub fn verify_proposer_slashing_pq_das_for_gossip(
+        &self,
+        proposer_slashing: types::ProposerSlashingPqDas,
+    ) -> Result<ObservationOutcome<types::ProposerSlashingPqDas, T::EthSpec>, Error> {
+        let wall_clock_state = self.wall_clock_state()?;
+        verify_slashing_signature_scheme(&wall_clock_state, SlashingForkScheme::PqDas)?;
+
+        Ok(self
+            .observed_proposer_slashings_pq_das
             .lock()
             .verify_and_observe(proposer_slashing, &wall_clock_state, &self.spec)?)
     }
@@ -3278,6 +3351,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .insert_proposer_slashing_izar(proposer_slashing)
     }
 
+    /// Accept a `pq_das` dual-mode proposer slashing and queue it for block inclusion.
+    pub fn import_proposer_slashing_pq_das(
+        &self,
+        proposer_slashing: SigVerifiedOp<types::ProposerSlashingPqDas, T::EthSpec>,
+    ) {
+        self.op_pool
+            .insert_proposer_slashing_pq_das(proposer_slashing)
+    }
+
     /// Verify an attester slashing before allowing it to propagate on the gossip network.
     ///
     /// For a slashing of the Izar fork (consensus-specs `specs/izar/p2p-interface.md`,
@@ -3302,12 +3384,25 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 return Err(Error::AttesterSlashingSignaturesLimitExceeded { count, max });
             }
         }
+        if let AttesterSlashing::PqDas(pq_slashing) = &attester_slashing {
+            let count = pq_slashing
+                .attestation_1
+                .attesting_indices
+                .len()
+                .saturating_add(pq_slashing.attestation_2.attesting_indices.len());
+            let max = self.spec.max_attester_slashing_signatures_per_block;
+            if count as u64 > max {
+                return Err(Error::AttesterSlashingSignaturesLimitExceeded { count, max });
+            }
+        }
 
         let wall_clock_state = self.wall_clock_state()?;
-        verify_slashing_signature_scheme(
-            &wall_clock_state,
-            matches!(attester_slashing, AttesterSlashing::Izar(_)),
-        )?;
+        let scheme = match &attester_slashing {
+            AttesterSlashing::PqDas(_) => SlashingForkScheme::PqDas,
+            AttesterSlashing::Izar(_) => SlashingForkScheme::Izar,
+            _ => SlashingForkScheme::Bls,
+        };
+        verify_slashing_signature_scheme(&wall_clock_state, scheme)?;
         Ok(self.observed_attester_slashings.lock().verify_and_observe(
             attester_slashing,
             &wall_clock_state,

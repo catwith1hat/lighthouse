@@ -272,6 +272,43 @@ impl<E: EthSpec> TryFrom<GetPayloadResponseIzar<E>> for BlockProposalContentsGlo
     }
 }
 
+impl<E: EthSpec> TryFrom<GetPayloadResponsePqDas<E>> for BlockProposalContentsGloas<E> {
+    type Error = ssz_types::Error;
+
+    fn try_from(response: GetPayloadResponsePqDas<E>) -> Result<Self, Self::Error> {
+        Ok(Self {
+            payload: ExecutionPayloadGloas {
+                parent_hash: response.execution_payload.parent_hash,
+                fee_recipient: response.execution_payload.fee_recipient,
+                state_root: response.execution_payload.state_root,
+                receipts_root: response.execution_payload.receipts_root,
+                logs_bloom: response.execution_payload.logs_bloom,
+                prev_randao: response.execution_payload.prev_randao,
+                block_number: response.execution_payload.block_number,
+                gas_limit: response.execution_payload.gas_limit,
+                gas_used: response.execution_payload.gas_used,
+                timestamp: response.execution_payload.timestamp,
+                extra_data: response.execution_payload.extra_data,
+                base_fee_per_gas: response.execution_payload.base_fee_per_gas,
+                block_hash: response.execution_payload.block_hash,
+                transactions: response.execution_payload.transactions,
+                withdrawals: response.execution_payload.withdrawals,
+                blob_gas_used: response.execution_payload.blob_gas_used,
+                excess_blob_gas: response.execution_payload.excess_blob_gas,
+                block_access_list: response.execution_payload.block_access_list,
+                slot_number: response.execution_payload.slot_number,
+            },
+            payload_value: response.block_value,
+            blob_kzg_commitments: ProgressiveKzgCommitments::<E>::new(
+                response.blobs_bundle.commitments.into(),
+            )?,
+            blobs_and_proofs: (response.blobs_bundle.blobs, response.blobs_bundle.proofs),
+            execution_requests: ExecutionRequests::PqDas(response.requests),
+            should_override_builder: response.should_override_builder,
+        })
+    }
+}
+
 pub enum BlockProposalContents<E: EthSpec, Payload: AbstractExecPayload<E>> {
     Payload {
         payload: Payload,
@@ -1025,9 +1062,10 @@ impl<E: EthSpec> ExecutionLayer<E> {
         let contents = match payload_response {
             GetPayloadResponse::Gloas(payload) => payload.try_into()?,
             GetPayloadResponse::Izar(payload) => payload.try_into()?,
+            GetPayloadResponse::PqDas(payload) => payload.try_into()?,
             _ => {
                 return Err(Error::Unexpected(
-                    "expected a Gloas or Izar engine_getPayloadV6 response".to_owned(),
+                    "expected a Gloas, Izar, or PqDas engine_getPayloadV6 response".to_owned(),
                 ));
             }
         };

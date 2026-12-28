@@ -27,8 +27,8 @@ pub use types::{
 use types::{
     ExecutionPayloadBellatrix, ExecutionPayloadCapella, ExecutionPayloadDeneb,
     ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas, ExecutionPayloadHeze,
-    ExecutionPayloadIzar, ExecutionRequests, KzgProofs, ProgressiveTransactions,
-    ProgressiveWithdrawals,
+    ExecutionPayloadIzar, ExecutionPayloadPqDas, ExecutionRequests, KzgProofs,
+    ProgressiveTransactions, ProgressiveWithdrawals,
 };
 use types::{GRAFFITI_BYTES_LEN, Graffiti};
 
@@ -40,7 +40,7 @@ mod new_payload_request;
 pub use new_payload_request::{
     NewPayloadRequest, NewPayloadRequestBellatrix, NewPayloadRequestCapella,
     NewPayloadRequestDeneb, NewPayloadRequestElectra, NewPayloadRequestFulu,
-    NewPayloadRequestGloas, NewPayloadRequestHeze, NewPayloadRequestIzar,
+    NewPayloadRequestGloas, NewPayloadRequestHeze, NewPayloadRequestIzar, NewPayloadRequestPqDas,
 };
 
 pub const LATEST_TAG: &str = "latest";
@@ -307,7 +307,7 @@ pub struct ProposeBlindedBlockResponse {
 }
 
 #[superstruct(
-    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar),
+    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas),
     variant_attributes(derive(Clone, Debug, PartialEq),),
     map_into(ExecutionPayload),
     map_ref_into(ExecutionPayloadRef),
@@ -335,10 +335,15 @@ pub struct GetPayloadResponse<E: EthSpec> {
     pub execution_payload: ExecutionPayloadHeze<E>,
     #[superstruct(only(Izar), partial_getter(rename = "execution_payload_izar"))]
     pub execution_payload: ExecutionPayloadIzar<E>,
+    #[superstruct(only(PqDas), partial_getter(rename = "execution_payload_pq_das"))]
+    pub execution_payload: ExecutionPayloadPqDas<E>,
     pub block_value: Uint256,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas))]
     pub blobs_bundle: BlobsBundle<E>,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar), partial_getter(copy))]
+    #[superstruct(
+        only(Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas),
+        partial_getter(copy)
+    )]
     pub should_override_builder: bool,
     #[superstruct(
         only(Electra, Fulu),
@@ -349,6 +354,8 @@ pub struct GetPayloadResponse<E: EthSpec> {
     pub requests: types::ExecutionRequestsGloas<E>,
     #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
     pub requests: types::ExecutionRequestsIzar<E>,
+    #[superstruct(only(PqDas), partial_getter(rename = "execution_requests_pq_das"))]
+    pub requests: types::ExecutionRequestsPqDas<E>,
 }
 
 impl<E: EthSpec> GetPayloadResponse<E> {
@@ -438,6 +445,12 @@ impl<E: EthSpec> From<GetPayloadResponse<E>>
                 inner.block_value,
                 Some(inner.blobs_bundle),
                 Some(ExecutionRequests::Izar(inner.requests)),
+            ),
+            GetPayloadResponse::PqDas(inner) => (
+                ExecutionPayload::PqDas(inner.execution_payload),
+                inner.block_value,
+                Some(inner.blobs_bundle),
+                Some(ExecutionRequests::PqDas(inner.requests)),
             ),
         }
     }

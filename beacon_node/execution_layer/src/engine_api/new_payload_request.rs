@@ -14,7 +14,7 @@ use types::{
 };
 
 #[superstruct(
-    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar),
+    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas),
     variant_attributes(derive(Clone, Debug, PartialEq),),
     map_into(ExecutionPayload),
     map_ref_into(ExecutionPayloadRef),
@@ -48,9 +48,11 @@ pub struct NewPayloadRequest<'block, E: EthSpec> {
     pub execution_payload: &'block ExecutionPayloadHeze<E>,
     #[superstruct(only(Izar), partial_getter(rename = "execution_payload_izar"))]
     pub execution_payload: &'block ExecutionPayloadGloas<E>,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar))]
+    #[superstruct(only(PqDas), partial_getter(rename = "execution_payload_pq_das"))]
+    pub execution_payload: &'block ExecutionPayloadGloas<E>,
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas))]
     pub versioned_hashes: Vec<VersionedHash>,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas))]
     pub parent_beacon_block_root: Hash256,
     #[superstruct(
         only(Electra, Fulu),
@@ -61,6 +63,8 @@ pub struct NewPayloadRequest<'block, E: EthSpec> {
     pub execution_requests: &'block ExecutionRequestsGloas<E>,
     #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
     pub execution_requests: &'block types::ExecutionRequestsIzar<E>,
+    #[superstruct(only(PqDas), partial_getter(rename = "execution_requests_pq_das"))]
+    pub execution_requests: &'block types::ExecutionRequestsPqDas<E>,
 }
 
 impl<'block, E: EthSpec> NewPayloadRequest<'block, E> {
@@ -86,6 +90,7 @@ impl<'block, E: EthSpec> NewPayloadRequest<'block, E> {
             Self::Gloas(request) => ExecutionPayloadRef::Gloas(request.execution_payload),
             Self::Heze(request) => ExecutionPayloadRef::Heze(request.execution_payload),
             Self::Izar(request) => ExecutionPayloadRef::Gloas(request.execution_payload),
+            Self::PqDas(request) => ExecutionPayloadRef::Gloas(request.execution_payload),
         }
     }
 
@@ -115,6 +120,7 @@ impl<'block, E: EthSpec> NewPayloadRequest<'block, E> {
             Self::Gloas(r) => Some(ExecutionRequestsRef::Gloas(r.execution_requests)),
             Self::Heze(r) => Some(ExecutionRequestsRef::Gloas(r.execution_requests)),
             Self::Izar(r) => Some(ExecutionRequestsRef::Izar(r.execution_requests)),
+            Self::PqDas(r) => Some(ExecutionRequestsRef::PqDas(r.execution_requests)),
         }
     }
 

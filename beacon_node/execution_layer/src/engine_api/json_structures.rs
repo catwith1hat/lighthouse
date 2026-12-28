@@ -8,7 +8,7 @@ use superstruct::superstruct;
 use types::data::{BlobsList, Cell, ColumnIndex};
 use types::execution::{
     BlockAccessList, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsIzar,
-    ProgressiveTransactions, RequestType,
+    ExecutionRequestsPqDas, ProgressiveTransactions, RequestType,
 };
 use types::kzg_ext::KzgCommitments;
 use types::{Blob, KzgProof};
@@ -682,7 +682,9 @@ fn parse_execution_requests<E: EthSpec>(
         })
     }
 
-    let mut requests = if fork_name.izar_enabled() {
+    let mut requests = if fork_name.pq_das_enabled() {
+        ExecutionRequests::PqDas(ExecutionRequestsPqDas::<E>::default())
+    } else if fork_name.izar_enabled() {
         ExecutionRequests::Izar(ExecutionRequestsIzar::<E>::default())
     } else if fork_name.gloas_enabled() {
         ExecutionRequests::Gloas(ExecutionRequestsGloas::<E>::default())
@@ -827,8 +829,19 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsIzar<E> {
     }
 }
 
+impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsPqDas<E> {
+    type Error = RequestsError;
+
+    fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
+        match parse_execution_requests::<E>(value, ForkName::PqDas)? {
+            ExecutionRequests::PqDas(requests) => Ok(requests),
+            _ => Err(RequestsError::VariantMismatch),
+        }
+    }
+}
+
 #[superstruct(
-    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar),
+    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas),
     variant_attributes(
         derive(Debug, PartialEq, Serialize, Deserialize),
         serde(bound = "E: EthSpec", rename_all = "camelCase")
@@ -858,13 +871,15 @@ pub struct JsonGetPayloadResponse<E: EthSpec> {
     pub execution_payload: JsonExecutionPayloadHeze<E>,
     #[superstruct(only(Izar), partial_getter(rename = "execution_payload_izar"))]
     pub execution_payload: JsonExecutionPayloadIzar<E>,
+    #[superstruct(only(PqDas), partial_getter(rename = "execution_payload_pq_das"))]
+    pub execution_payload: JsonExecutionPayloadGloas<E>,
     #[serde(with = "serde_utils::u256_hex_be")]
     pub block_value: Uint256,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas))]
     pub blobs_bundle: JsonBlobsBundleV1<E>,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas))]
     pub should_override_builder: bool,
-    #[superstruct(only(Electra, Fulu, Gloas, Heze, Izar))]
+    #[superstruct(only(Electra, Fulu, Gloas, Heze, Izar, PqDas))]
     pub execution_requests: JsonExecutionRequests,
 }
 
@@ -953,6 +968,41 @@ impl<E: EthSpec> TryFrom<JsonGetPayloadResponse<E>> for GetPayloadResponse<E> {
                     execution_payload: response.execution_payload.try_into().map_err(|e| {
                         format!("Failed to convert json to execution payload: {:?}", e)
                     })?,
+                    block_value: response.block_value,
+                    blobs_bundle: response.blobs_bundle.into(),
+                    should_override_builder: response.should_override_builder,
+                    requests: response.execution_requests.try_into().map_err(|e| {
+                        format!("Failed to convert json to execution requests: {:?}", e)
+                    })?,
+                }))
+            }
+            JsonGetPayloadResponse::PqDas(response) => {
+                let gloas: ExecutionPayloadGloas<E> =
+                    response.execution_payload.try_into().map_err(|e| {
+                        format!("Failed to convert json to execution payload: {:?}", e)
+                    })?;
+                Ok(GetPayloadResponse::PqDas(GetPayloadResponsePqDas {
+                    execution_payload: ExecutionPayloadPqDas {
+                        parent_hash: gloas.parent_hash,
+                        fee_recipient: gloas.fee_recipient,
+                        state_root: gloas.state_root,
+                        receipts_root: gloas.receipts_root,
+                        logs_bloom: gloas.logs_bloom,
+                        prev_randao: gloas.prev_randao,
+                        block_number: gloas.block_number,
+                        gas_limit: gloas.gas_limit,
+                        gas_used: gloas.gas_used,
+                        timestamp: gloas.timestamp,
+                        extra_data: gloas.extra_data,
+                        base_fee_per_gas: gloas.base_fee_per_gas,
+                        block_hash: gloas.block_hash,
+                        transactions: gloas.transactions,
+                        withdrawals: gloas.withdrawals,
+                        blob_gas_used: gloas.blob_gas_used,
+                        excess_blob_gas: gloas.excess_blob_gas,
+                        block_access_list: gloas.block_access_list,
+                        slot_number: gloas.slot_number,
+                    },
                     block_value: response.block_value,
                     blobs_bundle: response.blobs_bundle.into(),
                     should_override_builder: response.should_override_builder,
@@ -1708,6 +1758,31 @@ mod tests {
         assert!(matches!(
             parse_execution_requests::<Spec>(invalid, ForkName::Izar),
             Err(RequestsError::DecodeError(_))
+        ));
+    }
+
+    #[test]
+    fn pq_das_parse_execution_requests_decodes_0x05_and_0x06_and_checks_order() {
+        let wire = JsonExecutionRequests(vec![
+            format!("0x05{}", "01".repeat(148)),
+            format!("0x06{}", "02".repeat(108)),
+        ]);
+        let requests = parse_execution_requests::<Spec>(wire.clone(), ForkName::PqDas).unwrap();
+        assert!(matches!(requests, ExecutionRequests::PqDas(_)));
+        assert_eq!(JsonExecutionRequests::from(requests), wire);
+        assert!(parse_execution_requests::<Spec>(wire.clone(), ForkName::Gloas).is_err());
+
+        let mut reversed = wire.clone();
+        reversed.0.swap(0, 1);
+        assert!(matches!(
+            parse_execution_requests::<Spec>(reversed, ForkName::PqDas),
+            Err(RequestsError::InvalidOrdering)
+        ));
+
+        let dup = JsonExecutionRequests(vec![wire.0[0].clone(), wire.0[0].clone()]);
+        assert!(matches!(
+            parse_execution_requests::<Spec>(dup, ForkName::PqDas),
+            Err(RequestsError::InvalidOrdering)
         ));
     }
 

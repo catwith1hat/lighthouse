@@ -377,11 +377,18 @@ pub struct GossipVerifiedPayloadBid<E: EthSpec> {
     pub signed_bid: Arc<SignedExecutionPayloadBid<E>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BidFork {
+    Gloas,
+    Izar,
+    PqDas,
+}
+
 impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
     fn verify_message<T: BeaconChainTypes<EthSpec = E>>(
         bid: &ExecutionPayloadBid<E>,
         ctx: &GossipVerificationContext<'_, T>,
-        izar: bool,
+        bid_fork: BidFork,
         verify: impl FnOnce(&BeaconState<E>) -> Result<(), PayloadBidError>,
     ) -> Result<u64, PayloadBidError> {
         let bid_slot = bid.slot;
@@ -393,21 +400,28 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
 
         // TODO(gloas): Extract into `bid_value_over_threshold` on the bid cache and potentially
         // make this more sophisticated than just a <= check.
-        if ctx
-            .spec
-            .fork_name_at_slot::<T::EthSpec>(bid_slot)
-            .izar_enabled()
-            != izar
-        {
+        let slot_fork = ctx.spec.fork_name_at_slot::<T::EthSpec>(bid_slot);
+        let expected_fork = if slot_fork.pq_das_enabled() {
+            BidFork::PqDas
+        } else if slot_fork.izar_enabled() {
+            BidFork::Izar
+        } else {
+            BidFork::Gloas
+        };
+        if expected_fork != bid_fork {
             return Err(PayloadBidError::BadSignature);
         }
-        let cached_value = if izar {
-            ctx.gossip_verified_payload_bid_cache
-                .izar_value(bid_slot, bid_parent)
-        } else {
-            ctx.gossip_verified_payload_bid_cache
+        let cached_value = match bid_fork {
+            BidFork::PqDas => ctx
+                .gossip_verified_payload_bid_cache
+                .pq_das_value(bid_slot, bid_parent),
+            BidFork::Izar => ctx
+                .gossip_verified_payload_bid_cache
+                .izar_value(bid_slot, bid_parent),
+            BidFork::Gloas => ctx
+                .gossip_verified_payload_bid_cache
                 .get_highest_bid(bid_slot, bid_parent)
-                .map(|cached| cached.message.value)
+                .map(|cached| cached.message.value),
         };
         if let Some(cached_value) = cached_value
             && bid_value <= cached_value
@@ -488,14 +502,16 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
         )?;
 
         let cache = ctx.gossip_verified_proposer_preferences_cache;
-        let proposer_preferences = if izar {
-            cache
+        let proposer_preferences = match bid_fork {
+            BidFork::PqDas => cache
+                .get_pq_das(bid_slot, dependent_root)
+                .map(|p| p.message.clone()),
+            BidFork::Izar => cache
                 .get_izar(bid_slot, dependent_root)
-                .map(|p| p.message.clone())
-        } else {
-            cache
+                .map(|p| p.message.clone()),
+            BidFork::Gloas => cache
                 .get_preferences(&bid_slot, dependent_root)
-                .map(|p| p.message.clone())
+                .map(|p| p.message.clone()),
         }
         .ok_or(PayloadBidError::NoProposerPreferences { slot: bid_slot })?;
 
@@ -576,7 +592,7 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
     where
         T: BeaconChainTypes<EthSpec = E>,
     {
-        Self::verify_message(&signed_bid.message, ctx, false, |head_state| {
+        Self::verify_message(&signed_bid.message, ctx, BidFork::Gloas, |head_state| {
             execution_payload_bid_signature_set(
                 head_state,
                 |i| get_builder_pubkey_from_state(head_state, i),
@@ -621,7 +637,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         use state_processing::per_block_processing::xmss_signature_sets::execution_payload_bid_xmss_signature_set;
         let ctx = self.payload_bid_gossip_verification_context();
         let limit =
-            GossipVerifiedPayloadBid::verify_message(&signed.message, &ctx, true, |state| {
+            GossipVerifiedPayloadBid::verify_message(&signed.message, &ctx, BidFork::Izar, |state| {
                 execution_payload_bid_xmss_signature_set(state, signed, &self.spec)
                     .map_err(|_| PayloadBidError::BadSignature)?
                     .ok_or(PayloadBidError::BadSignature)?
@@ -631,6 +647,44 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             })?;
         ctx.gossip_verified_payload_bid_cache
             .observe_izar(&signed.message, limit)
+    }
+
+    /// Validate an external `pq_das` execution payload bid for gossip propagation.
+    pub fn verify_payload_bid_pq_das_for_gossip(
+        &self,
+        signed: &types::SignedExecutionPayloadBidPqDas<T::EthSpec>,
+    ) -> Result<(), PayloadBidError> {
+        use state_processing::per_block_processing::pq_das::verify_builder_signature_pq_das;
+        use types::{Domain, SignedRoot};
+
+        let ctx = self.payload_bid_gossip_verification_context();
+        let limit = GossipVerifiedPayloadBid::verify_message(
+            &signed.message,
+            &ctx,
+            BidFork::PqDas,
+            |state| {
+                let bid_epoch = signed.message.slot.epoch(T::EthSpec::slots_per_epoch());
+                let domain = self.spec.get_domain(
+                    bid_epoch,
+                    Domain::BeaconBuilder,
+                    &self.spec.fork_at_epoch(bid_epoch),
+                    state.genesis_validators_root(),
+                );
+                let signing_root = signed.message.signing_root(domain);
+                verify_builder_signature_pq_das(
+                    state,
+                    signed.message.builder_index,
+                    bid_epoch,
+                    signing_root,
+                    &signed.signature,
+                )
+                .map_err(|_| PayloadBidError::BadSignature)?
+                .then_some(())
+                .ok_or(PayloadBidError::BadSignature)
+            },
+        )?;
+        ctx.gossip_verified_payload_bid_cache
+            .observe_pq_das(&signed.message, limit)
     }
 
     /// Returns `Ok(GossipVerifiedPayloadBid)` if the supplied `bid` should be forwarded onto the

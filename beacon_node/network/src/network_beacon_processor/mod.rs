@@ -399,6 +399,24 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         })
     }
 
+    /// Create a new `Work` event for a `pq_das` dual-mode voluntary exit.
+    pub fn send_gossip_voluntary_exit_pq_das(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        voluntary_exit: Box<types::SignedVoluntaryExitPqDas>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || {
+            processor.process_gossip_voluntary_exit_pq_das(message_id, peer_id, *voluntary_exit)
+        };
+
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: false,
+            work: Work::GossipVoluntaryExit(Box::new(process_fn)),
+        })
+    }
+
     /// Create a new `Work` event for some proposer slashing.
     pub fn send_gossip_proposer_slashing(
         self: &Arc<Self>,
@@ -427,6 +445,28 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let processor = self.clone();
         let process_fn = move || {
             processor.process_gossip_proposer_slashing_izar(
+                message_id,
+                peer_id,
+                *proposer_slashing,
+            );
+        };
+
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: false,
+            work: Work::GossipProposerSlashing(Box::new(process_fn)),
+        })
+    }
+
+    /// Create a new `Work` event for a `pq_das` dual-mode proposer slashing.
+    pub fn send_gossip_proposer_slashing_pq_das(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        proposer_slashing: Box<types::ProposerSlashingPqDas>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || {
+            processor.process_gossip_proposer_slashing_pq_das(
                 message_id,
                 peer_id,
                 *proposer_slashing,
@@ -596,6 +636,22 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             drop_during_sync: true,
             work: Work::GossipExecutionPayloadBid(Box::new(move || {
                 let result = processor.chain.verify_payload_bid_izar_for_gossip(&bid);
+                processor.handle_execution_payload_bid_result(message_id, peer_id, result)
+            })),
+        })
+    }
+
+    pub fn send_gossip_execution_payload_bid_pq_das(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        bid: Box<types::SignedExecutionPayloadBidPqDas<T::EthSpec>>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::GossipExecutionPayloadBid(Box::new(move || {
+                let result = processor.chain.verify_payload_bid_pq_das_for_gossip(&bid);
                 processor.handle_execution_payload_bid_result(message_id, peer_id, result)
             })),
         })

@@ -1812,6 +1812,33 @@ impl<E: EthSpec> ValidatorMonitor<E> {
         )
     }
 
+    pub fn register_block_proposer_slashing_pq_das(&self, slashing: &types::ProposerSlashingPqDas) {
+        self.register_contradictory_headers(
+            "block",
+            &slashing.signed_header_1.message,
+            &slashing.signed_header_2.message,
+        )
+    }
+
+    pub fn register_gossip_proposer_slashing_pq_das(
+        &self,
+        slashing: &types::ProposerSlashingPqDas,
+    ) {
+        self.register_contradictory_headers(
+            "gossip",
+            &slashing.signed_header_1.message,
+            &slashing.signed_header_2.message,
+        )
+    }
+
+    pub fn register_api_proposer_slashing_pq_das(&self, slashing: &types::ProposerSlashingPqDas) {
+        self.register_contradictory_headers(
+            "api",
+            &slashing.signed_header_1.message,
+            &slashing.signed_header_2.message,
+        )
+    }
+
     fn register_proposer_slashing(&self, src: &str, slashing: &ProposerSlashing) {
         self.register_contradictory_headers(
             src,

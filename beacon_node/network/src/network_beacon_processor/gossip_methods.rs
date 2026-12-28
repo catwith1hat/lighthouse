@@ -2397,6 +2397,72 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         metrics::inc_counter(&metrics::BEACON_PROCESSOR_EXIT_IMPORTED_TOTAL);
     }
 
+    pub fn process_gossip_voluntary_exit_pq_das(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        voluntary_exit: types::SignedVoluntaryExitPqDas,
+    ) {
+        let validator_index = voluntary_exit.message.validator_index;
+
+        let exit = match self
+            .chain
+            .verify_voluntary_exit_pq_das_for_gossip(voluntary_exit)
+        {
+            Ok(ObservationOutcome::New(exit)) => exit,
+            Ok(ObservationOutcome::AlreadyKnown) => {
+                self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Ignore);
+                debug!(
+                    validator_index,
+                    peer = %peer_id,
+                    "Dropping pq_das exit for already exiting validator"
+                );
+                return;
+            }
+            Err(e) => {
+                debug!(
+                    validator_index,
+                    %peer_id,
+                    error = ?e,
+                    "Dropping invalid pq_das exit"
+                );
+                let validation_result = match e {
+                    BeaconChainError::ExitValidationError(ExitValidationError::Invalid(
+                        ExitInvalid::FutureEpoch { .. }
+                        | ExitInvalid::AlreadyExited(_)
+                        | ExitInvalid::PendingWithdrawalInQueue(_),
+                    )) => MessageAcceptance::Ignore,
+                    BeaconChainError::ExitValidationError(ExitValidationError::Invalid(_)) => {
+                        self.gossip_penalize_peer(
+                            peer_id,
+                            PeerAction::HighToleranceError,
+                            "invalid_gossip_exit",
+                        );
+                        MessageAcceptance::Reject
+                    }
+                    _ => MessageAcceptance::Ignore,
+                };
+                self.propagate_validation_result(message_id, peer_id, validation_result);
+                return;
+            }
+        };
+
+        metrics::inc_counter(&metrics::BEACON_PROCESSOR_EXIT_VERIFIED_TOTAL);
+
+        self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Accept);
+
+        self.chain
+            .validator_monitor
+            .read()
+            .register_gossip_voluntary_exit(&exit.as_inner().message);
+
+        self.chain.import_voluntary_exit_pq_das(exit);
+
+        debug!("Successfully imported pq_das voluntary exit");
+
+        metrics::inc_counter(&metrics::BEACON_PROCESSOR_EXIT_IMPORTED_TOTAL);
+    }
+
     pub fn process_gossip_proposer_slashing(
         self: &Arc<Self>,
         message_id: MessageId,
@@ -2524,6 +2590,69 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
 
             self.chain.import_proposer_slashing_izar(slashing);
             debug!("Successfully imported proposer slashing");
+
+            metrics::inc_counter(&metrics::BEACON_PROCESSOR_PROPOSER_SLASHING_IMPORTED_TOTAL);
+        }
+
+        validation_result
+    }
+
+    /// Verifies a `pq_das` dual-mode proposer slashing from gossip and imports it.
+    pub fn process_gossip_proposer_slashing_pq_das(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        proposer_slashing: types::ProposerSlashingPqDas,
+    ) -> MessageAcceptance {
+        let validator_index = proposer_slashing.signed_header_1.message.proposer_index;
+
+        let (validation_result, verified_slashing_opt) = match self
+            .chain
+            .verify_proposer_slashing_pq_das_for_gossip(proposer_slashing)
+        {
+            Ok(ObservationOutcome::New(slashing)) => (MessageAcceptance::Accept, Some(slashing)),
+            Ok(ObservationOutcome::AlreadyKnown) => {
+                debug!(
+                    reason = "Already seen a pq_das proposer slashing for that validator",
+                    validator_index,
+                    peer = %peer_id,
+                    "Dropping pq_das proposer slashing"
+                );
+                (MessageAcceptance::Ignore, None)
+            }
+            Err(e) => {
+                debug!(
+                    validator_index,
+                    %peer_id,
+                    error = ?e,
+                    "Dropping pq_das proposer slashing due to an error"
+                );
+
+                if matches!(e, BeaconChainError::ProposerSlashingValidationError(_)) {
+                    self.gossip_penalize_peer(
+                        peer_id,
+                        PeerAction::HighToleranceError,
+                        "invalid_gossip_proposer_slashing",
+                    );
+                    (MessageAcceptance::Reject, None)
+                } else {
+                    (MessageAcceptance::Ignore, None)
+                }
+            }
+        };
+
+        self.propagate_validation_result(message_id, peer_id, validation_result);
+
+        if let Some(slashing) = verified_slashing_opt {
+            metrics::inc_counter(&metrics::BEACON_PROCESSOR_PROPOSER_SLASHING_VERIFIED_TOTAL);
+
+            self.chain
+                .validator_monitor
+                .read()
+                .register_gossip_proposer_slashing_pq_das(slashing.as_inner());
+
+            self.chain.import_proposer_slashing_pq_das(slashing);
+            debug!("Successfully imported pq_das proposer slashing");
 
             metrics::inc_counter(&metrics::BEACON_PROCESSOR_PROPOSER_SLASHING_IMPORTED_TOTAL);
         }

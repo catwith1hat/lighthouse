@@ -473,9 +473,8 @@ impl SupportedProtocol {
             ProtocolId::new(Self::BlocksByRootV1, Encoding::SSZSnappy),
             ProtocolId::new(Self::PingV1, Encoding::SSZSnappy),
         ];
-        // [New in Izar] `GetMetaData v4`, for the `MetaData` without the `syncnets` field. The
-        // earlier versions are still served.
-        if fork_context.fork_exists(ForkName::Izar) {
+        // [New in Izar/PQ-DAS] `GetMetaData v4`, for the `MetaData` without the `syncnets` field.
+        if fork_context.fork_exists(ForkName::Izar) || fork_context.fork_exists(ForkName::PqDas) {
             supported.push(ProtocolId::new(Self::MetaDataV4, Encoding::SSZSnappy));
         }
         if fork_context.spec.is_peer_das_scheduled() {
@@ -1279,7 +1278,10 @@ mod tests {
                 fork_context.spec.is_peer_das_scheduled()
             }
 
-            MetaDataV4 => fork_context.fork_exists(ForkName::Izar),
+            MetaDataV4 => {
+                fork_context.fork_exists(ForkName::Izar)
+                    || fork_context.fork_exists(ForkName::PqDas)
+            }
 
             PayloadEnvelopesByRangeV1 | PayloadEnvelopesByRootV1 => {
                 fork_context.fork_exists(ForkName::Gloas)

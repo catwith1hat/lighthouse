@@ -134,11 +134,15 @@ impl<T: BeaconChainTypes> ValidatorPubkeyCache<T> {
             }
             new_pubkeys.truncate(num_finalized);
 
-            // A prefixed identifier is legal only in the Izar registry. Before
-            // Izar every key still has to pass BLS decompression.
-            let izar = state.fork_name_unchecked().izar_enabled();
-            if new_pubkeys.iter().any(|key| is_legacy_pubkey(key) == izar) {
-                return Err(BeaconChainError::UnexpectedValidatorKeyFormat);
+            // A prefixed identifier is legal only in the Izar registry. In `pq_das`, both legacy
+            // 48-byte BLS pubkeys and direct PQ-native synthetic pubkeys coexist. Before Izar
+            // every key still has to pass BLS decompression.
+            let fork = state.fork_name_unchecked();
+            if !fork.pq_das_enabled() {
+                let izar = fork.izar_enabled();
+                if new_pubkeys.iter().any(|key| is_legacy_pubkey(key) == izar) {
+                    return Err(BeaconChainError::UnexpectedValidatorKeyFormat);
+                }
             }
             self.import(new_pubkeys)
         } else {
