@@ -115,7 +115,7 @@ impl<E: EthSpec> LightClientBootstrap<E> {
             ForkName::Electra => Self::Electra(LightClientBootstrapElectra::from_ssz_bytes(bytes)?),
             ForkName::Fulu => Self::Fulu(LightClientBootstrapFulu::from_ssz_bytes(bytes)?),
             ForkName::Gloas => Self::Gloas(LightClientBootstrapGloas::from_ssz_bytes(bytes)?),
-            ForkName::Base | ForkName::Heze | ForkName::Izar => {
+            ForkName::Base | ForkName::Heze | ForkName::Izar | ForkName::PqDas => {
                 return Err(ssz::DecodeError::BytesInvalid(format!(
                     "LightClientBootstrap decoding for {fork_name} not implemented"
                 )));
@@ -139,6 +139,7 @@ impl<E: EthSpec> LightClientBootstrap<E> {
             ForkName::Gloas => <LightClientBootstrapGloas<E> as Encode>::ssz_fixed_len(),
             ForkName::Heze => <LightClientBootstrapAltair<E> as Encode>::ssz_fixed_len(),
             ForkName::Izar => <LightClientBootstrapAltair<E> as Encode>::ssz_fixed_len(),
+            ForkName::PqDas => <LightClientBootstrapAltair<E> as Encode>::ssz_fixed_len(),
         };
         fixed_len + LightClientHeader::<E>::ssz_max_var_len_for_fork(fork_name)
     }
@@ -198,6 +199,7 @@ impl<E: EthSpec> LightClientBootstrap<E> {
             }),
             ForkName::Heze => return Err(LightClientError::HezeNotImplemented),
             ForkName::Izar => return Err(LightClientError::IzarNotImplemented),
+            ForkName::PqDas => return Err(LightClientError::PqDasNotImplemented),
         };
 
         Ok(light_client_bootstrap)
@@ -260,6 +262,7 @@ impl<E: EthSpec> LightClientBootstrap<E> {
             }),
             ForkName::Heze => return Err(LightClientError::HezeNotImplemented),
             ForkName::Izar => return Err(LightClientError::IzarNotImplemented),
+            ForkName::PqDas => return Err(LightClientError::PqDasNotImplemented),
         };
 
         Ok(light_client_bootstrap)
@@ -308,7 +311,7 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for LightClientBootstrap
                     context
                 )));
             }
-            ForkName::Izar => {
+            ForkName::Izar | ForkName::PqDas => {
                 return Err(serde::de::Error::custom(format!(
                     "LightClientBootstrap failed to deserialize: unsupported fork '{}'",
                     context

@@ -347,7 +347,7 @@ impl<E: EthSpec> FullPayload<E> {
             ForkName::Deneb => Ok(FullPayloadDeneb::default().into()),
             ForkName::Electra => Ok(FullPayloadElectra::default().into()),
             ForkName::Fulu => Ok(FullPayloadFulu::default().into()),
-            ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
+            ForkName::Gloas | ForkName::Heze | ForkName::Izar | ForkName::PqDas => {
                 Err(BeaconStateError::IncorrectStateVariant)
             }
         }
@@ -1139,4 +1139,16 @@ pub struct NewPayloadRequestIzar<E: EthSpec> {
     pub versioned_hashes: VersionedHashes<E>,
     pub parent_beacon_block_root: Hash256,
     pub execution_requests: crate::ExecutionRequestsIzar<E>,
+}
+
+/// Spec type `NewPayloadRequest` for PQ-DAS.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode, TreeHash)]
+#[serde(bound = "E: EthSpec")]
+#[context_deserialize(ForkName)]
+#[tree_hash(struct_behaviour = "progressive_container", active_fields(1, 1, 1, 1))]
+pub struct NewPayloadRequestPqDas<E: EthSpec> {
+    pub execution_payload: ExecutionPayloadGloas<E>,
+    pub versioned_hashes: VersionedHashes<E>,
+    pub parent_beacon_block_root: Hash256,
+    pub execution_requests: crate::ExecutionRequestsPqDas<E>,
 }

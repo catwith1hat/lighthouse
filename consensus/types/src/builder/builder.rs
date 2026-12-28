@@ -1,7 +1,7 @@
 use std::ops::{Deref, DerefMut};
 
 use crate::{
-    Address, BeaconStateError, ChainSpec, Epoch, ForkName, Hash256,
+    Address, BeaconStateError, Bytes40, ChainSpec, Epoch, ForkName, Hash256,
     pq::{pubkey_xmss_bytes, xmss_deposit_pubkey},
 };
 use bls::PublicKeyBytes;
@@ -34,6 +34,18 @@ pub struct Builder {
     pub balance: u64,
     pub deposit_epoch: Epoch,
     pub withdrawable_epoch: Epoch,
+    /// The builder's leanXMSS public key (zero before PQ activation in `pq_das`).
+    #[serde(skip)]
+    #[ssz(skip_serializing, skip_deserializing)]
+    #[tree_hash(skip_hashing)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    pub pq_pubkey: Bytes40,
+    /// Epoch at which the builder transitions to post-quantum mode in `pq_das`.
+    #[serde(skip)]
+    #[ssz(skip_serializing, skip_deserializing)]
+    #[tree_hash(skip_hashing)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    pub pq_activation_epoch: Option<Epoch>,
 }
 
 impl Builder {
@@ -41,6 +53,21 @@ impl Builder {
     /// `XMSS_DEPOSIT_PREFIX`.
     pub fn xmss_pubkey(&self) -> XmssPublicKey {
         pubkey_xmss_bytes(&self.pubkey)
+    }
+
+    /// Returns `true` if the builder operates in post-quantum mode at `epoch` (`pq_das`).
+    pub fn is_pq_builder(&self, epoch: Epoch) -> bool {
+        self.pq_activation_epoch.is_some_and(|e| e <= epoch)
+    }
+
+    /// Returns the builder's leanXMSS public key as an [`XmssPublicKey`].
+    pub fn pq_pubkey_xmss(&self) -> XmssPublicKey {
+        XmssPublicKey::from(self.pq_pubkey.0)
+    }
+
+    /// Returns `pq_activation_epoch`, or `FAR_FUTURE_EPOCH` (`u64::MAX`) when unset.
+    pub fn pq_activation_epoch_or_far_future(&self) -> Epoch {
+        self.pq_activation_epoch.unwrap_or(Epoch::from(u64::MAX))
     }
 
     /// Construct a new registry entry from deposit data, extracting the execution address
@@ -66,6 +93,8 @@ impl Builder {
             balance: amount,
             deposit_epoch,
             withdrawable_epoch: spec.far_future_epoch,
+            pq_pubkey: Bytes40::ZERO,
+            pq_activation_epoch: None,
         })
     }
 }
@@ -124,6 +153,8 @@ impl From<BuilderIzarContainer> for BuilderIzar {
             balance: container.balance,
             deposit_epoch: container.deposit_epoch,
             withdrawable_epoch: container.withdrawable_epoch,
+            pq_pubkey: Bytes40::ZERO,
+            pq_activation_epoch: None,
         })
     }
 }
@@ -234,6 +265,176 @@ impl<'a> arbitrary::Arbitrary<'a> for BuilderIzar {
     }
 }
 
+/// The SSZ encoding, tree hash and JSON of the `pq_das` `Builder` progressive container (width 8,
+/// all fields active, 141 bytes).
+#[derive(Serialize, Deserialize, Encode, Decode, TreeHash)]
+#[serde(rename = "Builder", deny_unknown_fields)]
+#[tree_hash(
+    struct_behaviour = "progressive_container",
+    active_fields(1, 1, 1, 1, 1, 1, 1, 1)
+)]
+struct BuilderPqDasContainer {
+    pubkey: PublicKeyBytes,
+    #[serde(with = "serde_utils::quoted_u8")]
+    version: u8,
+    execution_address: Address,
+    #[serde(with = "serde_utils::quoted_u64")]
+    balance: u64,
+    deposit_epoch: Epoch,
+    withdrawable_epoch: Epoch,
+    pq_pubkey: XmssPublicKey,
+    pq_activation_epoch: Epoch,
+}
+
+/// A builder as the `pq_das` state stores it: [`Builder`] with the SSZ encoding, tree hash and
+/// JSON of the `pq_das` progressive container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct BuilderPqDas(Builder);
+
+impl BuilderPqDas {
+    pub fn into_builder(self) -> Builder {
+        self.0
+    }
+
+    fn to_container(&self) -> BuilderPqDasContainer {
+        BuilderPqDasContainer {
+            pubkey: self.pubkey,
+            version: self.version,
+            execution_address: self.execution_address,
+            balance: self.balance,
+            deposit_epoch: self.deposit_epoch,
+            withdrawable_epoch: self.withdrawable_epoch,
+            pq_pubkey: self.pq_pubkey_xmss(),
+            pq_activation_epoch: self.pq_activation_epoch_or_far_future(),
+        }
+    }
+}
+
+impl From<BuilderPqDasContainer> for BuilderPqDas {
+    fn from(container: BuilderPqDasContainer) -> Self {
+        Self(Builder {
+            pubkey: container.pubkey,
+            version: container.version,
+            execution_address: container.execution_address,
+            balance: container.balance,
+            deposit_epoch: container.deposit_epoch,
+            withdrawable_epoch: container.withdrawable_epoch,
+            pq_pubkey: Bytes40::from(container.pq_pubkey.to_bytes()),
+            pq_activation_epoch: (container.pq_activation_epoch != Epoch::from(u64::MAX))
+                .then_some(container.pq_activation_epoch),
+        })
+    }
+}
+
+impl From<Builder> for BuilderPqDas {
+    fn from(builder: Builder) -> Self {
+        Self(builder)
+    }
+}
+
+impl From<BuilderPqDas> for Builder {
+    fn from(builder: BuilderPqDas) -> Self {
+        builder.0
+    }
+}
+
+impl Deref for BuilderPqDas {
+    type Target = Builder;
+
+    fn deref(&self) -> &Builder {
+        &self.0
+    }
+}
+
+impl DerefMut for BuilderPqDas {
+    fn deref_mut(&mut self) -> &mut Builder {
+        &mut self.0
+    }
+}
+
+impl Serialize for BuilderPqDas {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_container().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BuilderPqDas {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        BuilderPqDasContainer::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl<'de> ContextDeserialize<'de, ForkName> for BuilderPqDas {
+    fn context_deserialize<D: Deserializer<'de>>(
+        deserializer: D,
+        _context: ForkName,
+    ) -> Result<Self, D::Error> {
+        Self::deserialize(deserializer)
+    }
+}
+
+impl ssz::Encode for BuilderPqDas {
+    fn is_ssz_fixed_len() -> bool {
+        <BuilderPqDasContainer as ssz::Encode>::is_ssz_fixed_len()
+    }
+
+    fn ssz_fixed_len() -> usize {
+        <BuilderPqDasContainer as ssz::Encode>::ssz_fixed_len()
+    }
+
+    fn ssz_bytes_len(&self) -> usize {
+        <BuilderPqDasContainer as ssz::Encode>::ssz_fixed_len()
+    }
+
+    fn ssz_append(&self, buf: &mut Vec<u8>) {
+        self.to_container().ssz_append(buf)
+    }
+}
+
+impl ssz::Decode for BuilderPqDas {
+    fn is_ssz_fixed_len() -> bool {
+        <BuilderPqDasContainer as ssz::Decode>::is_ssz_fixed_len()
+    }
+
+    fn ssz_fixed_len() -> usize {
+        <BuilderPqDasContainer as ssz::Decode>::ssz_fixed_len()
+    }
+
+    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
+        BuilderPqDasContainer::from_ssz_bytes(bytes).map(Self::from)
+    }
+}
+
+impl tree_hash::TreeHash for BuilderPqDas {
+    fn tree_hash_type() -> tree_hash::TreeHashType {
+        <BuilderPqDasContainer as tree_hash::TreeHash>::tree_hash_type()
+    }
+
+    fn tree_hash_packed_encoding(&self) -> tree_hash::PackedEncoding {
+        self.to_container().tree_hash_packed_encoding()
+    }
+
+    fn tree_hash_packing_factor() -> usize {
+        <BuilderPqDasContainer as tree_hash::TreeHash>::tree_hash_packing_factor()
+    }
+
+    fn tree_hash_root(&self) -> tree_hash::Hash256 {
+        self.to_container().tree_hash_root()
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for BuilderPqDas {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let mut builder = Builder::arbitrary(u)?;
+        builder.pq_pubkey = Bytes40::from(XmssPublicKey::arbitrary(u)?.to_bytes());
+        builder.pq_activation_epoch =
+            Option::<Epoch>::arbitrary(u)?.filter(|&e| e != Epoch::from(u64::MAX));
+        Ok(Self(builder))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +458,8 @@ mod tests {
             balance: 5,
             deposit_epoch: Epoch::new(6),
             withdrawable_epoch: Epoch::new(7),
+            pq_pubkey: Bytes40::ZERO,
+            pq_activation_epoch: None,
         }
     }
 

@@ -80,6 +80,12 @@ macro_rules! all_spec_consts {
             ATTESTING_SET_LIMIT = 16384,
             MAX_ATTESTATIONS_IZAR = 16,
             MAX_ATTESTER_SLASHINGS_IZAR = 64,
+            PTC_SIZE_PQ_DAS = 32,
+            MAX_COMMITTEES_PER_SLOT_PQ_DAS = 256,
+            MAX_VALIDATORS_PER_SLOT_PQ_DAS = 524288,
+            MAX_ATTESTATIONS_PQ_DAS = 16,
+            MAX_ATTESTER_SLASHINGS_PQ_DAS = 64,
+            AUDITED_SLOTS_LENGTH = 64,
         );
     };
 }
@@ -140,6 +146,11 @@ define_spec!(MinimalEthSpec, {
     MAX_BUILDERS_PER_WITHDRAWALS_SWEEP = 16,
     PTC_SIZE_IZAR = 8,
     MAX_ATTESTER_SLASHINGS_IZAR = 32,
+    PTC_SIZE_PQ_DAS = 8,
+    MAX_COMMITTEES_PER_SLOT_PQ_DAS = 64,
+    MAX_VALIDATORS_PER_SLOT_PQ_DAS = 131072,
+    MAX_ATTESTER_SLASHINGS_PQ_DAS = 32,
+    AUDITED_SLOTS_LENGTH = 16,
 });
 
 define_spec!(GnosisEthSpec, {
@@ -151,6 +162,7 @@ define_spec!(GnosisEthSpec, {
     PROPOSER_LOOKAHEAD_SLOTS = 32,
     MAX_PAYLOAD_ATTESTATIONS = 2,
     PTC_WINDOW_LENGTH = 48,
+    AUDITED_SLOTS_LENGTH = 32,
 });
 
 #[cfg(all(feature = "spec-minimal", feature = "spec-gnosis"))]

@@ -195,6 +195,16 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
     type MaxAttestationsIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type MaxAttesterSlashingsIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
 
+    /*
+     * New in PQ-DAS
+     */
+    type PtcSizePqDas: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxCommitteesPerSlotPqDas: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxValidatorsPerSlotPqDas: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxAttestationsPqDas: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxAttesterSlashingsPqDas: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type AuditedSlotsLength: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+
     fn default_spec() -> ChainSpec;
 
     fn spec_name() -> EthSpecId;
@@ -499,6 +509,36 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
         Self::MaxAttesterSlashingsIzar::to_usize()
     }
 
+    /// Returns the `PTC_SIZE_PQ_DAS` constant for this specification.
+    fn ptc_size_pq_das() -> usize {
+        Self::PtcSizePqDas::to_usize()
+    }
+
+    /// Returns the `MAX_COMMITTEES_PER_SLOT_PQ_DAS` constant for this specification.
+    fn max_committees_per_slot_pq_das() -> usize {
+        Self::MaxCommitteesPerSlotPqDas::to_usize()
+    }
+
+    /// Returns the `MAX_VALIDATORS_PER_SLOT_PQ_DAS` constant for this specification.
+    fn max_validators_per_slot_pq_das() -> usize {
+        Self::MaxValidatorsPerSlotPqDas::to_usize()
+    }
+
+    /// Returns the `MAX_ATTESTATIONS_PQ_DAS` constant for this specification.
+    fn max_attestations_pq_das() -> usize {
+        Self::MaxAttestationsPqDas::to_usize()
+    }
+
+    /// Returns the `MAX_ATTESTER_SLASHINGS_PQ_DAS` constant for this specification.
+    fn max_attester_slashings_pq_das() -> usize {
+        Self::MaxAttesterSlashingsPqDas::to_usize()
+    }
+
+    /// Returns the `AUDITED_SLOTS_LENGTH` constant for this specification.
+    fn audited_slots_length() -> usize {
+        Self::AuditedSlotsLength::to_usize()
+    }
+
     /// Returns the `MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE` constant for this specification.
     fn max_signed_aggregate_and_proof_size() -> usize;
 
@@ -593,6 +633,12 @@ macro_rules! preset_types {
         type AttestingSetLimit = U<{ $spec::ATTESTING_SET_LIMIT }>;
         type MaxAttestationsIzar = U<{ $spec::MAX_ATTESTATIONS_IZAR }>;
         type MaxAttesterSlashingsIzar = U<{ $spec::MAX_ATTESTER_SLASHINGS_IZAR }>;
+        type PtcSizePqDas = U<{ $spec::PTC_SIZE_PQ_DAS }>;
+        type MaxCommitteesPerSlotPqDas = U<{ $spec::MAX_COMMITTEES_PER_SLOT_PQ_DAS }>;
+        type MaxValidatorsPerSlotPqDas = U<{ $spec::MAX_VALIDATORS_PER_SLOT_PQ_DAS }>;
+        type MaxAttestationsPqDas = U<{ $spec::MAX_ATTESTATIONS_PQ_DAS }>;
+        type MaxAttesterSlashingsPqDas = U<{ $spec::MAX_ATTESTER_SLASHINGS_PQ_DAS }>;
+        type AuditedSlotsLength = U<{ $spec::AUDITED_SLOTS_LENGTH }>;
     };
 }
 

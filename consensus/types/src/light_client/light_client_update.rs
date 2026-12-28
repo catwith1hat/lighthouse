@@ -147,7 +147,7 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for LightClientUpdate<E>
             serde::de::Error::custom(format!("LightClientUpdate failed to deserialize: {:?}", e))
         };
         Ok(match context {
-            ForkName::Base | ForkName::Heze | ForkName::Izar => {
+            ForkName::Base | ForkName::Heze | ForkName::Izar | ForkName::PqDas => {
                 return Err(serde::de::Error::custom(format!(
                     "LightClientUpdate failed to deserialize: unsupported fork '{}'",
                     context
@@ -344,6 +344,7 @@ impl<E: EthSpec> LightClientUpdate<E> {
             // if you need to test or support lightclient usages
             ForkName::Heze => return Err(LightClientError::HezeNotImplemented),
             ForkName::Izar => return Err(LightClientError::IzarNotImplemented),
+            ForkName::PqDas => return Err(LightClientError::PqDasNotImplemented),
         };
 
         Ok(light_client_update)
@@ -359,7 +360,7 @@ impl<E: EthSpec> LightClientUpdate<E> {
             ForkName::Electra => Self::Electra(LightClientUpdateElectra::from_ssz_bytes(bytes)?),
             ForkName::Fulu => Self::Fulu(LightClientUpdateFulu::from_ssz_bytes(bytes)?),
             ForkName::Gloas => Self::Gloas(LightClientUpdateGloas::from_ssz_bytes(bytes)?),
-            ForkName::Base | ForkName::Heze | ForkName::Izar => {
+            ForkName::Base | ForkName::Heze | ForkName::Izar | ForkName::PqDas => {
                 return Err(ssz::DecodeError::BytesInvalid(format!(
                     "LightClientUpdate decoding for {fork_name} not implemented"
                 )));
@@ -527,6 +528,7 @@ impl<E: EthSpec> LightClientUpdate<E> {
             ForkName::Gloas => min_len!(LightClientUpdateGloas),
             ForkName::Heze => 0,
             ForkName::Izar => 0,
+            ForkName::PqDas => 0,
         };
         min_len + 2 * LightClientHeader::<E>::ssz_max_var_len_for_fork(fork_name)
     }

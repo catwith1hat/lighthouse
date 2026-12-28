@@ -25,6 +25,8 @@ pub enum ForkName {
     Gloas,
     Heze,
     Izar,
+    /// Post-Quantum Distributed Attestation Sampling (branches directly off Gloas).
+    PqDas,
 }
 
 impl ForkName {
@@ -40,6 +42,7 @@ impl ForkName {
             ForkName::Gloas,
             ForkName::Heze,
             ForkName::Izar,
+            ForkName::PqDas,
         ]
     }
 
@@ -77,6 +80,7 @@ impl ForkName {
                 spec.gloas_fork_epoch = None;
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
+                spec.pq_das_fork_epoch = None;
                 spec
             }
             ForkName::Altair => {
@@ -89,6 +93,7 @@ impl ForkName {
                 spec.gloas_fork_epoch = None;
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
+                spec.pq_das_fork_epoch = None;
                 spec
             }
             ForkName::Bellatrix => {
@@ -101,6 +106,7 @@ impl ForkName {
                 spec.gloas_fork_epoch = None;
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
+                spec.pq_das_fork_epoch = None;
                 spec
             }
             ForkName::Capella => {
@@ -113,6 +119,7 @@ impl ForkName {
                 spec.gloas_fork_epoch = None;
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
+                spec.pq_das_fork_epoch = None;
                 spec
             }
             ForkName::Deneb => {
@@ -125,6 +132,7 @@ impl ForkName {
                 spec.gloas_fork_epoch = None;
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
+                spec.pq_das_fork_epoch = None;
                 spec
             }
             ForkName::Electra => {
@@ -137,6 +145,7 @@ impl ForkName {
                 spec.gloas_fork_epoch = None;
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
+                spec.pq_das_fork_epoch = None;
                 spec
             }
             ForkName::Fulu => {
@@ -149,6 +158,7 @@ impl ForkName {
                 spec.gloas_fork_epoch = None;
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
+                spec.pq_das_fork_epoch = None;
                 spec
             }
             ForkName::Gloas => {
@@ -161,6 +171,7 @@ impl ForkName {
                 spec.gloas_fork_epoch = Some(Epoch::new(0));
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
+                spec.pq_das_fork_epoch = None;
                 spec
             }
             ForkName::Heze => {
@@ -173,6 +184,7 @@ impl ForkName {
                 spec.gloas_fork_epoch = Some(Epoch::new(0));
                 spec.heze_fork_epoch = Some(Epoch::new(0));
                 spec.izar_fork_epoch = None;
+                spec.pq_das_fork_epoch = None;
                 spec
             }
             ForkName::Izar => {
@@ -185,6 +197,20 @@ impl ForkName {
                 spec.gloas_fork_epoch = Some(Epoch::new(0));
                 spec.heze_fork_epoch = Some(Epoch::new(0));
                 spec.izar_fork_epoch = Some(Epoch::new(0));
+                spec.pq_das_fork_epoch = None;
+                spec
+            }
+            ForkName::PqDas => {
+                spec.altair_fork_epoch = Some(Epoch::new(0));
+                spec.bellatrix_fork_epoch = Some(Epoch::new(0));
+                spec.capella_fork_epoch = Some(Epoch::new(0));
+                spec.deneb_fork_epoch = Some(Epoch::new(0));
+                spec.electra_fork_epoch = Some(Epoch::new(0));
+                spec.fulu_fork_epoch = Some(Epoch::new(0));
+                spec.gloas_fork_epoch = Some(Epoch::new(0));
+                spec.heze_fork_epoch = None;
+                spec.izar_fork_epoch = None;
+                spec.pq_das_fork_epoch = Some(Epoch::new(0));
                 spec
             }
         }
@@ -205,6 +231,7 @@ impl ForkName {
             ForkName::Gloas => Some(ForkName::Fulu),
             ForkName::Heze => Some(ForkName::Gloas),
             ForkName::Izar => Some(ForkName::Heze),
+            ForkName::PqDas => Some(ForkName::Gloas),
         }
     }
 
@@ -223,6 +250,7 @@ impl ForkName {
             ForkName::Gloas => Some(ForkName::Heze),
             ForkName::Heze => Some(ForkName::Izar),
             ForkName::Izar => None,
+            ForkName::PqDas => None,
         }
     }
 
@@ -255,16 +283,22 @@ impl ForkName {
     }
 
     pub fn heze_enabled(self) -> bool {
-        self >= ForkName::Heze
+        matches!(self, ForkName::Heze | ForkName::Izar)
     }
 
     pub fn izar_enabled(self) -> bool {
-        self >= ForkName::Izar
+        matches!(self, ForkName::Izar)
+    }
+
+    pub fn pq_das_enabled(self) -> bool {
+        matches!(self, ForkName::PqDas)
     }
 
     /// Weights in timely source, target and head order (EIP-8390).
     pub fn participation_flag_weights(self) -> [u64; crate::consts::altair::NUM_FLAG_INDICES] {
-        if self.izar_enabled() {
+        if self.pq_das_enabled() {
+            crate::consts::pq_das::PARTICIPATION_FLAG_WEIGHTS
+        } else if self.izar_enabled() {
             crate::consts::pq::PARTICIPATION_FLAG_WEIGHTS
         } else {
             crate::consts::altair::PARTICIPATION_FLAG_WEIGHTS
@@ -327,6 +361,7 @@ impl FromStr for ForkName {
             "gloas" => ForkName::Gloas,
             "heze" => ForkName::Heze,
             "izar" => ForkName::Izar,
+            "pq_das" | "pq-das" => ForkName::PqDas,
             _ => return Err(format!("unknown fork name: {}", fork_name)),
         })
     }
@@ -345,6 +380,7 @@ impl Display for ForkName {
             ForkName::Gloas => "gloas".fmt(f),
             ForkName::Heze => "heze".fmt(f),
             ForkName::Izar => "izar".fmt(f),
+            ForkName::PqDas => "pq_das".fmt(f),
         }
     }
 }
@@ -376,13 +412,32 @@ mod test {
 
     #[test]
     fn previous_and_next_fork_consistent() {
-        assert_eq!(ForkName::latest().next_fork(), None);
+        assert_eq!(ForkName::Izar.next_fork(), None);
+        assert_eq!(ForkName::PqDas.next_fork(), None);
         assert_eq!(ForkName::Base.previous_fork(), None);
+        assert_eq!(ForkName::PqDas.previous_fork(), Some(ForkName::Gloas));
 
-        for (prev_fork, fork) in ForkName::list_all().into_iter().tuple_windows() {
+        let linear = [
+            ForkName::Base,
+            ForkName::Altair,
+            ForkName::Bellatrix,
+            ForkName::Capella,
+            ForkName::Deneb,
+            ForkName::Electra,
+            ForkName::Fulu,
+            ForkName::Gloas,
+            ForkName::Heze,
+            ForkName::Izar,
+        ];
+        for (prev_fork, fork) in linear.into_iter().tuple_windows() {
             assert_eq!(prev_fork.next_fork(), Some(fork));
             assert_eq!(fork.previous_fork(), Some(prev_fork));
         }
+
+        assert!(ForkName::PqDas.gloas_enabled());
+        assert!(!ForkName::PqDas.heze_enabled());
+        assert!(!ForkName::PqDas.izar_enabled());
+        assert!(ForkName::PqDas.pq_das_enabled());
     }
 
     #[test]
@@ -418,15 +473,29 @@ mod test {
         while let Some(next_fork) = fork.next_fork() {
             fork = next_fork;
         }
-        assert_eq!(ForkName::latest(), fork);
+        assert_eq!(fork, ForkName::Izar);
+        assert_eq!(ForkName::PqDas.next_fork(), None);
     }
 
     #[test]
     fn fork_ord_consistent() {
-        for (prev_fork, fork) in ForkName::list_all().into_iter().tuple_windows() {
+        let linear = [
+            ForkName::Base,
+            ForkName::Altair,
+            ForkName::Bellatrix,
+            ForkName::Capella,
+            ForkName::Deneb,
+            ForkName::Electra,
+            ForkName::Fulu,
+            ForkName::Gloas,
+            ForkName::Heze,
+            ForkName::Izar,
+        ];
+        for (prev_fork, fork) in linear.into_iter().tuple_windows() {
             assert_eq!(prev_fork.next_fork(), Some(fork));
             assert_eq!(fork.previous_fork(), Some(prev_fork));
             assert!(prev_fork < fork);
         }
+        assert!(ForkName::Gloas < ForkName::PqDas);
     }
 }

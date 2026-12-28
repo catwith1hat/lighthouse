@@ -32,6 +32,7 @@ macro_rules! map_execution_payload_into_full_payload {
             ExecutionPayload::Gloas(_) => panic!("FullPayload::Gloas does not exist!"),
             ExecutionPayload::Heze(_) => panic!("FullPayload::Heze does not exist!"),
             ExecutionPayload::Izar(_) => panic!("FullPayload::Izar does not exist!"),
+            ExecutionPayload::PqDas(_) => panic!("FullPayload::PqDas does not exist!"),
         }
     };
 }
@@ -63,6 +64,7 @@ macro_rules! map_execution_payload_into_blinded_payload {
             ExecutionPayload::Gloas(_) => panic!("BlindedPayload::Gloas does not exist!"),
             ExecutionPayload::Heze(_) => panic!("BlindedPayload::Heze does not exist!"),
             ExecutionPayload::Izar(_) => panic!("BlindedPayload::Izar does not exist!"),
+            ExecutionPayload::PqDas(_) => panic!("BlindedPayload::PqDas does not exist!"),
         }
     };
 }
@@ -109,6 +111,7 @@ macro_rules! map_execution_payload_ref_into_execution_payload_header {
             ExecutionPayloadRef::Gloas(_) => panic!("ExecutionPayloadHeader::Gloas does not exist!"),
             ExecutionPayloadRef::Heze(_) => panic!("ExecutionPayloadHeader::Heze does not exist!"),
             ExecutionPayloadRef::Izar(_) => panic!("ExecutionPayloadHeader::Izar does not exist!"),
+            ExecutionPayloadRef::PqDas(_) => panic!("ExecutionPayloadHeader::PqDas does not exist!"),
         }
     }
 }

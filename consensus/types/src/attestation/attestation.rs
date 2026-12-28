@@ -21,6 +21,7 @@ use crate::{
     core::{ChainSpec, Domain, EthSpec, Hash256, SignedRoot, Slot, SlotData},
     fork::{Fork, ForkName},
     pq::{XmssSignature, XmssSignatures},
+    pq_das::{ConsensusSignature, ConsensusSignatures},
 };
 
 #[derive(Debug, PartialEq, Clone)]
@@ -40,7 +41,7 @@ impl From<ssz_types::Error> for Error {
 }
 
 #[superstruct(
-    variants(Base, Electra, Gloas, Izar),
+    variants(Base, Electra, Gloas, Izar, PqDas),
     variant_attributes(
         derive(
             Debug,
@@ -69,6 +70,10 @@ impl From<ssz_types::Error> for Error {
         Izar(tree_hash(
             struct_behaviour = "progressive_container",
             active_fields(1, 1, 1, 1)
+        )),
+        PqDas(tree_hash(
+            struct_behaviour = "progressive_container",
+            active_fields(1, 1, 1, 1)
         ))
     ),
     ref_attributes(derive(TreeHash), tree_hash(enum_behaviour = "transparent")),
@@ -92,7 +97,7 @@ pub struct Attestation<E: EthSpec> {
     #[superstruct(only(Electra), partial_getter(rename = "aggregation_bits_electra"))]
     pub aggregation_bits: BitList<E::MaxValidatorsPerSlot>,
     // [Modified in Gloas:EIP7688]
-    #[superstruct(only(Gloas, Izar), partial_getter(rename = "aggregation_bits_gloas"))]
+    #[superstruct(only(Gloas, Izar, PqDas), partial_getter(rename = "aggregation_bits_gloas"))]
     pub aggregation_bits: ProgressiveBitList,
     pub data: AttestationData,
     #[superstruct(only(Base, Electra, Gloas))]
@@ -101,8 +106,15 @@ pub struct Attestation<E: EthSpec> {
     // [Modified in Izar]
     #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
     pub signature: XmssSignatures<E>,
-    #[superstruct(only(Electra, Gloas, Izar))]
+    /// One BLS or leanXMSS `ConsensusSignature` for each attester, in ascending validator index order.
+    // [Modified in PQ-DAS]
+    #[superstruct(only(PqDas), partial_getter(rename = "signature_pq_das"))]
+    pub signature: ConsensusSignatures<E>,
+    #[superstruct(only(Electra, Gloas, Izar), partial_getter(rename = "committee_bits_electra"))]
     pub committee_bits: BitVector<E::MaxCommitteesPerSlot>,
+    // [Modified in PQ-DAS]
+    #[superstruct(only(PqDas), partial_getter(rename = "committee_bits_pq_das"))]
+    pub committee_bits: BitVector<E::MaxCommitteesPerSlotPqDas>,
 }
 
 impl<E: EthSpec> Hash for Attestation<E> {
@@ -115,6 +127,7 @@ impl<E: EthSpec> Hash for Attestation<E> {
             Attestation::Electra(att) => att.hash(state),
             Attestation::Gloas(att) => att.hash(state),
             Attestation::Izar(att) => att.hash(state),
+            Attestation::PqDas(att) => att.hash(state),
         }
     }
 }
@@ -132,7 +145,25 @@ impl<E: EthSpec> Attestation<E> {
         payload_present: bool,
         spec: &ChainSpec,
     ) -> Result<Self, Error> {
-        if spec.fork_name_at_slot::<E>(slot).izar_enabled() {
+        if spec.fork_name_at_slot::<E>(slot).pq_das_enabled() {
+            let mut committee_bits: BitVector<E::MaxCommitteesPerSlotPqDas> = BitVector::default();
+            committee_bits
+                .set(committee_index as usize, true)
+                .map_err(|_| Error::InvalidCommitteeIndex)?;
+            let index = if payload_present { 1u64 } else { 0u64 };
+            Ok(Attestation::PqDas(AttestationPqDas {
+                aggregation_bits: ProgressiveBitList::with_capacity(committee_length),
+                data: AttestationData {
+                    slot,
+                    index,
+                    beacon_block_root,
+                    source,
+                    target,
+                },
+                signature: ConsensusSignatures::<E>::empty(),
+                committee_bits,
+            }))
+        } else if spec.fork_name_at_slot::<E>(slot).izar_enabled() {
             let mut committee_bits: BitVector<E::MaxCommitteesPerSlot> = BitVector::default();
             committee_bits
                 .set(committee_index as usize, true)
@@ -217,7 +248,10 @@ impl<E: EthSpec> Attestation<E> {
                 AttestationRef::Base(oth) => {
                     att.aggregate(oth);
                 }
-                AttestationRef::Electra(_) | AttestationRef::Gloas(_) | AttestationRef::Izar(_) => {
+                AttestationRef::Electra(_)
+                | AttestationRef::Gloas(_)
+                | AttestationRef::Izar(_)
+                | AttestationRef::PqDas(_) => {
                     debug_assert!(false, "Cannot aggregate attestations from different forks");
                 }
             },
@@ -225,7 +259,10 @@ impl<E: EthSpec> Attestation<E> {
                 AttestationRef::Electra(oth) => {
                     att.aggregate(oth);
                 }
-                AttestationRef::Base(_) | AttestationRef::Gloas(_) | AttestationRef::Izar(_) => {
+                AttestationRef::Base(_)
+                | AttestationRef::Gloas(_)
+                | AttestationRef::Izar(_)
+                | AttestationRef::PqDas(_) => {
                     debug_assert!(false, "Cannot aggregate attestations from different forks");
                 }
             },
@@ -233,12 +270,18 @@ impl<E: EthSpec> Attestation<E> {
                 AttestationRef::Gloas(oth) => {
                     att.aggregate(oth);
                 }
-                AttestationRef::Base(_) | AttestationRef::Electra(_) | AttestationRef::Izar(_) => {
+                AttestationRef::Base(_)
+                | AttestationRef::Electra(_)
+                | AttestationRef::Izar(_)
+                | AttestationRef::PqDas(_) => {
                     debug_assert!(false, "Cannot aggregate attestations from different forks");
                 }
             },
             Attestation::Izar(_) => {
                 debug_assert!(false, "Cannot aggregate Izar attestations");
+            }
+            Attestation::PqDas(_) => {
+                debug_assert!(false, "Cannot aggregate PQ-DAS attestations");
             }
         }
     }
@@ -277,12 +320,13 @@ impl<E: EthSpec> Attestation<E> {
                 genesis_validators_root,
                 spec,
             ),
-            Attestation::Izar(_) => Err(Error::IncorrectStateVariant),
+            Attestation::Izar(_) | Attestation::PqDas(_) => Err(Error::IncorrectStateVariant),
         }
     }
 
     /// Returns an `AlreadySigned` error if the `committee_position`'th bit is already `true`, and
-    /// an `IncorrectStateVariant` error for an Izar attestation, which holds no BLS signature.
+    /// an `IncorrectStateVariant` error for an Izar or PQ-DAS attestation, which holds no
+    /// aggregate BLS signature.
     pub fn add_signature(
         &mut self,
         signature: &Signature,
@@ -292,7 +336,7 @@ impl<E: EthSpec> Attestation<E> {
             Attestation::Base(att) => att.add_signature(signature, committee_position),
             Attestation::Electra(att) => att.add_signature(signature, committee_position),
             Attestation::Gloas(att) => att.add_signature(signature, committee_position),
-            Attestation::Izar(_) => Err(Error::IncorrectStateVariant),
+            Attestation::Izar(_) | Attestation::PqDas(_) => Err(Error::IncorrectStateVariant),
         }
     }
 
@@ -302,6 +346,7 @@ impl<E: EthSpec> Attestation<E> {
             Attestation::Electra(att) => att.committee_index(),
             Attestation::Gloas(att) => att.committee_index(),
             Attestation::Izar(att) => att.committee_index(),
+            Attestation::PqDas(att) => att.committee_index(),
         }
     }
 
@@ -311,6 +356,7 @@ impl<E: EthSpec> Attestation<E> {
             Attestation::Electra(att) => att.get_committee_indices().into_iter().collect(),
             Attestation::Gloas(att) => att.get_committee_indices().into_iter().collect(),
             Attestation::Izar(att) => att.get_committee_indices().into_iter().collect(),
+            Attestation::PqDas(att) => att.get_committee_indices().into_iter().collect(),
         }
     }
 
@@ -328,6 +374,7 @@ impl<E: EthSpec> Attestation<E> {
             Attestation::Electra(att) => att.aggregation_bits.get(index),
             Attestation::Gloas(att) => att.aggregation_bits.get(index),
             Attestation::Izar(att) => att.aggregation_bits.get(index),
+            Attestation::PqDas(att) => att.aggregation_bits.get(index),
         }
     }
 
@@ -341,11 +388,12 @@ impl<E: EthSpec> Attestation<E> {
             Attestation::Electra(att) => att.aggregation_bits.set(index, value),
             Attestation::Gloas(att) => att.aggregation_bits.set(index, value),
             Attestation::Izar(att) => att.aggregation_bits.set(index, value),
+            Attestation::PqDas(att) => att.aggregation_bits.set(index, value),
         }
     }
 
-    /// Returns an `IncorrectStateVariant` error for an Izar attestation, whose signatures are not
-    /// that of a `SingleAttestation`.
+    /// Returns an `IncorrectStateVariant` error for an Izar or PQ-DAS attestation, whose
+    /// signatures are not that of a `SingleAttestation`.
     pub fn to_single_attestation_with_attester_index(
         &self,
         attester_index: u64,
@@ -354,7 +402,7 @@ impl<E: EthSpec> Attestation<E> {
             Self::Base(attn) => attn.to_single_attestation_with_attester_index(attester_index),
             Self::Electra(attn) => attn.to_single_attestation_with_attester_index(attester_index),
             Self::Gloas(attn) => attn.to_single_attestation_with_attester_index(attester_index),
-            Self::Izar(_) => Err(Error::IncorrectStateVariant),
+            Self::Izar(_) | Self::PqDas(_) => Err(Error::IncorrectStateVariant),
         }
     }
 
@@ -382,7 +430,9 @@ impl<'a, E: EthSpec> AttestationRefMut<'a, E> {
             AttestationRefMut::Base(attestation) => Ok(&mut attestation.signature),
             AttestationRefMut::Electra(attestation) => Ok(&mut attestation.signature),
             AttestationRefMut::Gloas(attestation) => Ok(&mut attestation.signature),
-            AttestationRefMut::Izar(_) => Err(Error::IncorrectStateVariant),
+            AttestationRefMut::Izar(_) | AttestationRefMut::PqDas(_) => {
+                Err(Error::IncorrectStateVariant)
+            }
         }
     }
 }
@@ -415,6 +465,7 @@ impl<'a, E: EthSpec> AttestationRef<'a, E> {
             AttestationRef::Electra(att) => att.committee_index(),
             AttestationRef::Gloas(att) => att.committee_index(),
             AttestationRef::Izar(att) => att.committee_index(),
+            AttestationRef::PqDas(att) => att.committee_index(),
         }
     }
 
@@ -660,6 +711,37 @@ impl<E: EthSpec> AttestationIzar<E> {
     }
 }
 
+impl<E: EthSpec> AttestationPqDas<E> {
+    pub fn committee_index(&self) -> Option<u64> {
+        self.committee_bits
+            .iter()
+            .enumerate()
+            .find(|&(_, bit)| bit)
+            .map(|(index, _)| index as u64)
+    }
+
+    pub fn get_aggregation_bits(&self) -> Vec<u64> {
+        self.aggregation_bits
+            .iter()
+            .enumerate()
+            .filter_map(|(index, bit)| if bit { Some(index as u64) } else { None })
+            .collect()
+    }
+
+    pub fn get_committee_indices(&self) -> Vec<u64> {
+        self.committee_bits
+            .iter()
+            .enumerate()
+            .filter_map(|(index, bit)| if bit { Some(index as u64) } else { None })
+            .collect()
+    }
+
+    /// The signatures of the attesters, in ascending order of their validator indices.
+    pub fn signatures(&self) -> impl ExactSizeIterator<Item = &ConsensusSignature> + '_ {
+        self.signature.iter()
+    }
+}
+
 impl<E: EthSpec> AttestationBase<E> {
     /// Aggregate another Attestation into this one.
     ///
@@ -763,6 +845,7 @@ pub enum AttestationOnDisk<E: EthSpec> {
     Electra(AttestationElectra<E>),
     Gloas(AttestationGloas<E>),
     Izar(AttestationIzar<E>),
+    PqDas(AttestationPqDas<E>),
 }
 
 impl<E: EthSpec> AttestationOnDisk<E> {
@@ -772,6 +855,7 @@ impl<E: EthSpec> AttestationOnDisk<E> {
             AttestationOnDisk::Electra(att) => AttestationRefOnDisk::Electra(att),
             AttestationOnDisk::Gloas(att) => AttestationRefOnDisk::Gloas(att),
             AttestationOnDisk::Izar(att) => AttestationRefOnDisk::Izar(att),
+            AttestationOnDisk::PqDas(att) => AttestationRefOnDisk::PqDas(att),
         }
     }
 }
@@ -783,6 +867,7 @@ pub enum AttestationRefOnDisk<'a, E: EthSpec> {
     Electra(&'a AttestationElectra<E>),
     Gloas(&'a AttestationGloas<E>),
     Izar(&'a AttestationIzar<E>),
+    PqDas(&'a AttestationPqDas<E>),
 }
 
 impl<E: EthSpec> From<Attestation<E>> for AttestationOnDisk<E> {
@@ -792,6 +877,7 @@ impl<E: EthSpec> From<Attestation<E>> for AttestationOnDisk<E> {
             Attestation::Electra(attestation) => Self::Electra(attestation),
             Attestation::Gloas(attestation) => Self::Gloas(attestation),
             Attestation::Izar(attestation) => Self::Izar(attestation),
+            Attestation::PqDas(attestation) => Self::PqDas(attestation),
         }
     }
 }
@@ -803,6 +889,7 @@ impl<E: EthSpec> From<AttestationOnDisk<E>> for Attestation<E> {
             AttestationOnDisk::Electra(attestation) => Self::Electra(attestation),
             AttestationOnDisk::Gloas(attestation) => Self::Gloas(attestation),
             AttestationOnDisk::Izar(attestation) => Self::Izar(attestation),
+            AttestationOnDisk::PqDas(attestation) => Self::PqDas(attestation),
         }
     }
 }
@@ -814,6 +901,7 @@ impl<'a, E: EthSpec> From<AttestationRef<'a, E>> for AttestationRefOnDisk<'a, E>
             AttestationRef::Electra(attestation) => Self::Electra(attestation),
             AttestationRef::Gloas(attestation) => Self::Gloas(attestation),
             AttestationRef::Izar(attestation) => Self::Izar(attestation),
+            AttestationRef::PqDas(attestation) => Self::PqDas(attestation),
         }
     }
 }
@@ -825,6 +913,7 @@ impl<'a, E: EthSpec> From<AttestationRefOnDisk<'a, E>> for AttestationRef<'a, E>
             AttestationRefOnDisk::Electra(attestation) => Self::Electra(attestation),
             AttestationRefOnDisk::Gloas(attestation) => Self::Gloas(attestation),
             AttestationRefOnDisk::Izar(attestation) => Self::Izar(attestation),
+            AttestationRefOnDisk::PqDas(attestation) => Self::PqDas(attestation),
         }
     }
 }
@@ -834,7 +923,11 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for Attestation<E> {
     where
         D: Deserializer<'de>,
     {
-        if context.izar_enabled() {
+        if context.pq_das_enabled() {
+            AttestationPqDas::<E>::deserialize(deserializer)
+                .map_err(serde::de::Error::custom)
+                .map(Attestation::PqDas)
+        } else if context.izar_enabled() {
             AttestationIzar::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
                 .map(Attestation::Izar)

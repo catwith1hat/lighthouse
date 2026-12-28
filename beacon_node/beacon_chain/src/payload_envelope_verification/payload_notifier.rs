@@ -99,6 +99,11 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
                     execution_requests: &envelope.message.execution_requests,
                 })
             }
+            SignedExecutionPayloadEnvelope::PqDas(_) => {
+                return Err(PayloadVerificationError::BeaconChainError(Box::new(
+                    types::BeaconStateError::IncorrectStateVariant.into(),
+                )));
+            }
         })
     }
 }

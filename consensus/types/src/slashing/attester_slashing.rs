@@ -8,14 +8,14 @@ use tree_hash_derive::TreeHash;
 use crate::{
     attestation::{
         IndexedAttestationBase, IndexedAttestationElectra, IndexedAttestationGloas,
-        IndexedAttestationIzar, IndexedAttestationRef,
+        IndexedAttestationIzar, IndexedAttestationPqDas, IndexedAttestationRef,
     },
     core::EthSpec,
     fork::ForkName,
 };
 
 #[superstruct(
-    variants(Base, Electra, Gloas, Izar),
+    variants(Base, Electra, Gloas, Izar, PqDas),
     variant_attributes(
         derive(
             Educe,
@@ -66,6 +66,7 @@ pub enum AttesterSlashingOnDisk<E: EthSpec> {
     Electra(AttesterSlashingElectra<E>),
     Gloas(AttesterSlashingGloas<E>),
     Izar(AttesterSlashingIzar<E>),
+    PqDas(AttesterSlashingPqDas<E>),
 }
 
 #[derive(Debug, Clone, Encode)]
@@ -75,6 +76,7 @@ pub enum AttesterSlashingRefOnDisk<'a, E: EthSpec> {
     Electra(&'a AttesterSlashingElectra<E>),
     Gloas(&'a AttesterSlashingGloas<E>),
     Izar(&'a AttesterSlashingIzar<E>),
+    PqDas(&'a AttesterSlashingPqDas<E>),
 }
 
 impl<E: EthSpec> From<AttesterSlashing<E>> for AttesterSlashingOnDisk<E> {
@@ -84,6 +86,7 @@ impl<E: EthSpec> From<AttesterSlashing<E>> for AttesterSlashingOnDisk<E> {
             AttesterSlashing::Electra(attester_slashing) => Self::Electra(attester_slashing),
             AttesterSlashing::Gloas(attester_slashing) => Self::Gloas(attester_slashing),
             AttesterSlashing::Izar(attester_slashing) => Self::Izar(attester_slashing),
+            AttesterSlashing::PqDas(attester_slashing) => Self::PqDas(attester_slashing),
         }
     }
 }
@@ -95,6 +98,7 @@ impl<E: EthSpec> From<AttesterSlashingOnDisk<E>> for AttesterSlashing<E> {
             AttesterSlashingOnDisk::Electra(attester_slashing) => Self::Electra(attester_slashing),
             AttesterSlashingOnDisk::Gloas(attester_slashing) => Self::Gloas(attester_slashing),
             AttesterSlashingOnDisk::Izar(attester_slashing) => Self::Izar(attester_slashing),
+            AttesterSlashingOnDisk::PqDas(attester_slashing) => Self::PqDas(attester_slashing),
         }
     }
 }
@@ -108,6 +112,7 @@ impl<'a, E: EthSpec> From<AttesterSlashingRefOnDisk<'a, E>> for AttesterSlashing
             }
             AttesterSlashingRefOnDisk::Gloas(attester_slashing) => Self::Gloas(attester_slashing),
             AttesterSlashingRefOnDisk::Izar(attester_slashing) => Self::Izar(attester_slashing),
+            AttesterSlashingRefOnDisk::PqDas(attester_slashing) => Self::PqDas(attester_slashing),
         }
     }
 }
@@ -119,6 +124,7 @@ impl<'a, E: EthSpec> From<AttesterSlashingRef<'a, E>> for AttesterSlashingRefOnD
             AttesterSlashingRef::Electra(attester_slashing) => Self::Electra(attester_slashing),
             AttesterSlashingRef::Gloas(attester_slashing) => Self::Gloas(attester_slashing),
             AttesterSlashingRef::Izar(attester_slashing) => Self::Izar(attester_slashing),
+            AttesterSlashingRef::PqDas(attester_slashing) => Self::PqDas(attester_slashing),
         }
     }
 }
@@ -161,7 +167,11 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for AttesterSlashing<E> 
     where
         D: Deserializer<'de>,
     {
-        if context.izar_enabled() {
+        if context.pq_das_enabled() {
+            AttesterSlashingPqDas::<E>::deserialize(deserializer)
+                .map_err(serde::de::Error::custom)
+                .map(AttesterSlashing::PqDas)
+        } else if context.izar_enabled() {
             AttesterSlashingIzar::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
                 .map(AttesterSlashing::Izar)

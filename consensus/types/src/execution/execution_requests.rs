@@ -16,6 +16,7 @@ use crate::{
     deposit::DepositRequest,
     fork::{ForkName, ForkVersionDecode},
     pq::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest},
+    pq_das::ValidatorPqRegistrationRequestPqDas,
     state::BeaconStateError,
     withdrawal::WithdrawalRequest,
 };
@@ -38,7 +39,7 @@ pub type BuilderExitRequests<E> =
 /// builder request lists are new in Gloas (EIP-8282). The `Izar` variant adds the EIP-8483
 /// registration lists. They are committed to but not processed in Izar.
 #[superstruct(
-    variants(Electra, Gloas, Izar),
+    variants(Electra, Gloas, Izar, PqDas),
     variant_attributes(
         derive(
             Default,
@@ -68,6 +69,10 @@ pub type BuilderExitRequests<E> =
         Izar(tree_hash(
             struct_behaviour = "progressive_container",
             active_fields(1, 1, 1, 1, 1, 1, 1)
+        )),
+        PqDas(tree_hash(
+            struct_behaviour = "progressive_container",
+            active_fields(1, 1, 1, 1, 1, 1, 1)
         ))
     ),
     cast_error(
@@ -92,31 +97,37 @@ pub type BuilderExitRequests<E> =
 pub struct ExecutionRequests<E: EthSpec> {
     #[superstruct(only(Electra), partial_getter(rename = "deposits_electra"))]
     pub deposits: DepositRequests<E>,
-    #[superstruct(only(Gloas, Izar), partial_getter(rename = "deposits_gloas"))]
+    #[superstruct(only(Gloas, Izar, PqDas), partial_getter(rename = "deposits_gloas"))]
     pub deposits: ProgressiveVariableList<DepositRequest>,
     #[superstruct(only(Electra), partial_getter(rename = "withdrawals_electra"))]
     pub withdrawals: WithdrawalRequests<E>,
-    #[superstruct(only(Gloas, Izar), partial_getter(rename = "withdrawals_gloas"))]
+    #[superstruct(only(Gloas, Izar, PqDas), partial_getter(rename = "withdrawals_gloas"))]
     pub withdrawals: ProgressiveVariableList<WithdrawalRequest, E::MaxWithdrawalRequestsPerPayload>,
     #[superstruct(only(Electra), partial_getter(rename = "consolidations_electra"))]
     pub consolidations: ConsolidationRequests<E>,
-    #[superstruct(only(Gloas, Izar), partial_getter(rename = "consolidations_gloas"))]
+    #[superstruct(only(Gloas, Izar, PqDas), partial_getter(rename = "consolidations_gloas"))]
     pub consolidations:
         ProgressiveVariableList<ConsolidationRequest, E::MaxConsolidationRequestsPerPayload>,
     // [New in Gloas:EIP8282] The builder request lists are present from the Gloas variant on.
-    #[superstruct(only(Gloas, Izar))]
+    #[superstruct(only(Gloas, Izar, PqDas))]
     pub builder_deposits:
         ProgressiveVariableList<BuilderDepositRequest, E::MaxBuilderDepositRequestsPerPayload>,
-    #[superstruct(only(Gloas, Izar))]
+    #[superstruct(only(Gloas, Izar, PqDas))]
     pub builder_exits:
         ProgressiveVariableList<BuilderExitRequest, E::MaxBuilderExitRequestsPerPayload>,
-    // [New in Heze:EIP8483] The registration lists are only present on the Izar variant.
-    #[superstruct(only(Izar))]
+    // [New in Heze:EIP8483] The registration lists are only present on the Izar and PQ-DAS variants.
+    #[superstruct(only(Izar), partial_getter(rename = "validator_pq_registrations_izar"))]
     pub validator_pq_registrations: ProgressiveVariableList<
         ValidatorPqRegistrationRequest,
         E::MaxValidatorPqRegistrationRequestsPerPayload,
     >,
-    #[superstruct(only(Izar))]
+    // [Modified in PQ-DAS] 148-byte registration request (no `sweep_threshold`).
+    #[superstruct(only(PqDas), partial_getter(rename = "validator_pq_registrations_pq_das"))]
+    pub validator_pq_registrations: ProgressiveVariableList<
+        ValidatorPqRegistrationRequestPqDas,
+        E::MaxValidatorPqRegistrationRequestsPerPayload,
+    >,
+    #[superstruct(only(Izar, PqDas))]
     pub builder_pq_registrations: ProgressiveVariableList<
         BuilderPqRegistrationRequest,
         E::MaxBuilderPqRegistrationRequestsPerPayload,
@@ -128,7 +139,11 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionRequests<E>
     where
         D: Deserializer<'de>,
     {
-        if context.izar_enabled() {
+        if context.pq_das_enabled() {
+            ExecutionRequestsPqDas::<E>::deserialize(deserializer)
+                .map_err(serde::de::Error::custom)
+                .map(ExecutionRequests::PqDas)
+        } else if context.izar_enabled() {
             ExecutionRequestsIzar::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
                 .map(ExecutionRequests::Izar)
@@ -162,6 +177,7 @@ impl<E: EthSpec> ForkVersionDecode for ExecutionRequests<E> {
                 ExecutionRequestsGloas::from_ssz_bytes(bytes).map(Self::Gloas)
             }
             ForkName::Izar => ExecutionRequestsIzar::from_ssz_bytes(bytes).map(Self::Izar),
+            ForkName::PqDas => ExecutionRequestsPqDas::from_ssz_bytes(bytes).map(Self::PqDas),
         }
     }
 }
@@ -197,6 +213,7 @@ impl<E: EthSpec> ExecutionRequests<E> {
             Self::Electra(r) => r.get_execution_requests_list(),
             Self::Gloas(r) => r.get_execution_requests_list(),
             Self::Izar(r) => r.get_execution_requests_list(),
+            Self::PqDas(r) => r.get_execution_requests_list(),
         }
     }
 
@@ -214,6 +231,7 @@ impl<'a, E: EthSpec> ExecutionRequestsRef<'a, E> {
             Self::Electra(r) => r.get_execution_requests_list(),
             Self::Gloas(r) => r.get_execution_requests_list(),
             Self::Izar(r) => r.get_execution_requests_list(),
+            Self::PqDas(r) => r.get_execution_requests_list(),
         }
     }
 
@@ -322,6 +340,69 @@ impl<E: EthSpec> ExecutionRequestsIzar<E> {
                 self.builder_pq_registrations.as_ssz_bytes(),
             ),
         ])
+    }
+}
+
+impl<E: EthSpec> ExecutionRequestsPqDas<E> {
+    pub fn get_execution_requests_list(&self) -> Vec<Bytes> {
+        build_execution_requests_list(vec![
+            (
+                RequestType::Deposit,
+                self.deposits.is_empty(),
+                self.deposits.as_ssz_bytes(),
+            ),
+            (
+                RequestType::Withdrawal,
+                self.withdrawals.is_empty(),
+                self.withdrawals.as_ssz_bytes(),
+            ),
+            (
+                RequestType::Consolidation,
+                self.consolidations.is_empty(),
+                self.consolidations.as_ssz_bytes(),
+            ),
+            (
+                RequestType::BuilderDeposit,
+                self.builder_deposits.is_empty(),
+                self.builder_deposits.as_ssz_bytes(),
+            ),
+            (
+                RequestType::BuilderExit,
+                self.builder_exits.is_empty(),
+                self.builder_exits.as_ssz_bytes(),
+            ),
+            (
+                RequestType::ValidatorPqRegistration,
+                self.validator_pq_registrations.is_empty(),
+                self.validator_pq_registrations.as_ssz_bytes(),
+            ),
+            (
+                RequestType::BuilderPqRegistration,
+                self.builder_pq_registrations.is_empty(),
+                self.builder_pq_registrations.as_ssz_bytes(),
+            ),
+        ])
+    }
+}
+
+impl<E: EthSpec> From<ExecutionRequestsGloas<E>> for ExecutionRequestsPqDas<E> {
+    fn from(requests: ExecutionRequestsGloas<E>) -> Self {
+        let ExecutionRequestsGloas {
+            deposits,
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
+        } = requests;
+        Self {
+            deposits,
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
+            validator_pq_registrations: ProgressiveVariableList::default(),
+            builder_pq_registrations: ProgressiveVariableList::default(),
+        }
     }
 }
 

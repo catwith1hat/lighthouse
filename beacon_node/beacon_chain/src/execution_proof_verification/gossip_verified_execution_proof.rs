@@ -277,6 +277,15 @@ fn get_execution_proof<T: BeaconChainTypes>(
             }
             .tree_hash_root()
         }
+        SignedExecutionPayloadEnvelope::PqDas(envelope) => {
+            types::execution::NewPayloadRequestPqDas::<T::EthSpec> {
+                execution_payload: envelope.message.payload,
+                versioned_hashes,
+                parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                execution_requests: envelope.message.execution_requests,
+            }
+            .tree_hash_root()
+        }
     };
     Ok(ExecutionProof {
         proof_data: proof_envelope.proof_data.clone(),

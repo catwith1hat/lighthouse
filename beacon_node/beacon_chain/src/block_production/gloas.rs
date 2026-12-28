@@ -574,9 +574,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     AttesterSlashing::Gloas(a) => a,
                     // The block body holds Gloas slashings, which cannot carry the XMSS
                     // signatures of an Izar slashing.
-                    AttesterSlashing::Izar(_) => {
+                    AttesterSlashing::Izar(_) | AttesterSlashing::PqDas(_) => {
                         return Err(BlockProductionError::InvalidBlockVariant(
-                            "Izar attester slashing in a block from before the Izar fork"
+                            "Izar or PQ-DAS attester slashing in a block from before the fork"
                                 .to_owned(),
                         ));
                     }
@@ -606,9 +606,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 Attestation::Gloas(a) => Some(Ok(a)),
                 // The block body holds Gloas attestations, which cannot carry the XMSS
                 // signatures of an Izar attestation.
-                Attestation::Izar(_) => Some(Err(BlockProductionError::InvalidBlockVariant(
-                    "Izar attestation in a block from before the Izar fork".to_owned(),
-                ))),
+                Attestation::Izar(_) | Attestation::PqDas(_) => {
+                    Some(Err(BlockProductionError::InvalidBlockVariant(
+                        "Izar or PQ-DAS attestation in a block from before the fork".to_owned(),
+                    )))
+                }
             })
             .collect::<Result<Vec<_>, BlockProductionError>>()?;
 
@@ -820,9 +822,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     _phantom: PhantomData::<FullPayload<T::EthSpec>>,
                 },
             }),
-            BeaconState::Izar(_) => {
+            BeaconState::Izar(_) | BeaconState::PqDas(_) => {
                 return Err(BlockProductionError::InvalidBlockVariant(
-                    "Cannot produce an Izar block with a BLS signature".to_owned(),
+                    "Cannot produce an Izar or PQ-DAS block with a BLS signature".to_owned(),
                 ));
             }
         };

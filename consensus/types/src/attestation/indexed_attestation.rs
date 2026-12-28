@@ -18,6 +18,7 @@ use crate::{
     core::EthSpec,
     fork::ForkName,
     pq::{XmssSignature, XmssSignatures},
+    pq_das::{ConsensusSignature, ConsensusSignatures},
 };
 
 /// Details an attestation that can be slashable.
@@ -26,7 +27,7 @@ use crate::{
 ///
 /// Spec v0.12.1
 #[superstruct(
-    variants(Base, Electra, Gloas, Izar),
+    variants(Base, Electra, Gloas, Izar, PqDas),
     variant_attributes(
         derive(
             Debug,
@@ -53,6 +54,10 @@ use crate::{
             active_fields(1, 1, 1)
         )),
         Izar(tree_hash(
+            struct_behaviour = "progressive_container",
+            active_fields(1, 1, 1)
+        )),
+        PqDas(tree_hash(
             struct_behaviour = "progressive_container",
             active_fields(1, 1, 1)
         ))
@@ -85,6 +90,10 @@ pub struct IndexedAttestation<E: EthSpec> {
     #[superstruct(only(Gloas, Izar), partial_getter(rename = "attesting_indices_gloas"))]
     #[serde(with = "ssz_types::serde_utils::quoted_u64_var_list")]
     pub attesting_indices: ProgressiveVariableList<u64, E::MaxValidatorsPerSlot>,
+    // [Modified in PQ-DAS]
+    #[superstruct(only(PqDas), partial_getter(rename = "attesting_indices_pq_das"))]
+    #[serde(with = "ssz_types::serde_utils::quoted_u64_var_list")]
+    pub attesting_indices: ProgressiveVariableList<u64, E::MaxValidatorsPerSlotPqDas>,
     pub data: AttestationData,
     #[superstruct(only(Base, Electra, Gloas))]
     pub signature: AggregateSignature,
@@ -92,6 +101,10 @@ pub struct IndexedAttestation<E: EthSpec> {
     // [Modified in Izar]
     #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
     pub signature: XmssSignatures<E>,
+    /// One BLS or leanXMSS `ConsensusSignature` for each of `attesting_indices`, in ascending order.
+    // [Modified in PQ-DAS]
+    #[superstruct(only(PqDas), partial_getter(rename = "signature_pq_das"))]
+    pub signature: ConsensusSignatures<E>,
 }
 
 impl<E: EthSpec> IndexedAttestation<E> {
@@ -159,19 +172,19 @@ impl<E: EthSpec> IndexedAttestation<E> {
                     signature: att.signature,
                 })
             }
-            Self::Izar(_) => Err(AttestationError::IncorrectStateVariant),
+            Self::Izar(_) | Self::PqDas(_) => Err(AttestationError::IncorrectStateVariant),
         }
     }
 
-    /// Returns an `IncorrectStateVariant` error for an Izar attestation, whose XMSS signatures no
-    /// earlier variant can hold.
+    /// Returns an `IncorrectStateVariant` error for an Izar or PQ-DAS attestation, whose
+    /// signatures no earlier variant can hold.
     pub fn to_gloas(self) -> Result<IndexedAttestationGloas<E>, AttestationError> {
         let attesting_indices = ProgressiveVariableList::new(self.attesting_indices_to_vec())?;
         let (data, signature) = match self {
             Self::Base(att) => (att.data, att.signature),
             Self::Electra(att) => (att.data, att.signature),
             Self::Gloas(att) => return Ok(att),
-            Self::Izar(_) => return Err(AttestationError::IncorrectStateVariant),
+            Self::Izar(_) | Self::PqDas(_) => return Err(AttestationError::IncorrectStateVariant),
         };
         Ok(IndexedAttestationGloas {
             attesting_indices,
@@ -246,6 +259,7 @@ impl<E: EthSpec> Hash for IndexedAttestation<E> {
             IndexedAttestation::Electra(att) => att.attesting_indices.hash(state),
             IndexedAttestation::Gloas(att) => att.attesting_indices.hash(state),
             IndexedAttestation::Izar(att) => att.attesting_indices.hash(state),
+            IndexedAttestation::PqDas(att) => att.attesting_indices.hash(state),
         };
         self.data().hash(state);
         match self {
@@ -253,6 +267,7 @@ impl<E: EthSpec> Hash for IndexedAttestation<E> {
             IndexedAttestation::Electra(att) => att.signature.as_ssz_bytes().hash(state),
             IndexedAttestation::Gloas(att) => att.signature.as_ssz_bytes().hash(state),
             IndexedAttestation::Izar(att) => att.signature.as_ssz_bytes().hash(state),
+            IndexedAttestation::PqDas(att) => att.signature.as_ssz_bytes().hash(state),
         };
     }
 }
@@ -260,6 +275,13 @@ impl<E: EthSpec> Hash for IndexedAttestation<E> {
 impl<E: EthSpec> IndexedAttestationIzar<E> {
     /// The signatures of `attesting_indices`, in the same order if there is one for each.
     pub fn signatures(&self) -> impl ExactSizeIterator<Item = &XmssSignature> + '_ {
+        self.signature.iter()
+    }
+}
+
+impl<E: EthSpec> IndexedAttestationPqDas<E> {
+    /// The signatures of `attesting_indices`, in the same order if there is one for each.
+    pub fn signatures(&self) -> impl ExactSizeIterator<Item = &ConsensusSignature> + '_ {
         self.signature.iter()
     }
 }

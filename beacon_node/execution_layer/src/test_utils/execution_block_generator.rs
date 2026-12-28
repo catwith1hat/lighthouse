@@ -959,6 +959,7 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
                 ExecutionRequests::Electra(requests) => ExecutionRequestsRef::Electra(requests),
                 ExecutionRequests::Gloas(requests) => ExecutionRequestsRef::Gloas(requests),
                 ExecutionRequests::Izar(requests) => ExecutionRequestsRef::Izar(requests),
+                ExecutionRequests::PqDas(requests) => ExecutionRequestsRef::PqDas(requests),
             };
             calculate_execution_block_hash(
                 execution_payload.to_ref(),
@@ -1150,7 +1151,7 @@ pub fn generate_genesis_header<E: EthSpec>(spec: &ChainSpec) -> Option<Execution
             *header.transactions_root_mut() = empty_transactions_root;
             Some(header)
         }
-        ForkName::Izar => {
+        ForkName::Izar | ForkName::PqDas => {
             let mut header = ExecutionPayloadHeader::Fulu(<_>::default());
             *header.block_hash_mut() = genesis_block_hash.unwrap_or_default();
             *header.transactions_root_mut() = empty_transactions_root;

@@ -1972,6 +1972,12 @@ where
                     .unwrap();
                 Attestation::Izar(attn)
             }
+            Attestation::PqDas(mut attn) => {
+                attn.aggregation_bits
+                    .set(aggregation_bit_index, true)
+                    .unwrap();
+                Attestation::PqDas(attn)
+            }
         };
 
         let aggregation_bits = attestation.get_aggregation_bits();

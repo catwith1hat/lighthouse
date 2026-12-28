@@ -269,6 +269,12 @@ pub fn verify_execution_payload_envelope_at_slot<E: EthSpec>(
                     })?
                     .verify()
             }
+            // TODO(pq-das): verify PQ-DAS dual-mode envelope signature in Milestone 2.
+            SignedExecutionPayloadEnvelope::PqDas(_) => {
+                return Err(EnvelopeProcessingError::BeaconStateError(
+                    BeaconStateError::IncorrectStateVariant,
+                ));
+            }
         };
         if !is_signature_valid {
             return Err(EnvelopeProcessingError::BadSignature);

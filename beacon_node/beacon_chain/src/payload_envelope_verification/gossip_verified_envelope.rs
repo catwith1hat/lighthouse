@@ -221,6 +221,41 @@ fn execution_request_list_bounds<E: EthSpec>(
                 ),
             ]
         }
+        ExecutionPayloadEnvelopeRef::PqDas(envelope) => {
+            let requests = &envelope.execution_requests;
+            vec![
+                (
+                    "withdrawal_requests",
+                    requests.withdrawals.len(),
+                    E::max_withdrawal_requests_per_payload(),
+                ),
+                (
+                    "consolidation_requests",
+                    requests.consolidations.len(),
+                    E::max_consolidation_requests_per_payload(),
+                ),
+                (
+                    "builder_deposit_requests",
+                    requests.builder_deposits.len(),
+                    E::max_builder_deposit_requests_per_payload(),
+                ),
+                (
+                    "builder_exit_requests",
+                    requests.builder_exits.len(),
+                    E::max_builder_exit_requests_per_payload(),
+                ),
+                (
+                    "validator_pq_registration_requests",
+                    requests.validator_pq_registrations.len(),
+                    E::max_validator_pq_registration_requests_per_payload(),
+                ),
+                (
+                    "builder_pq_registration_requests",
+                    requests.builder_pq_registrations.len(),
+                    E::max_builder_pq_registration_requests_per_payload(),
+                ),
+            ]
+        }
     }
 }
 
@@ -420,6 +455,10 @@ fn verify_unknown_block_envelope<T: BeaconChainTypes>(
             .map_err(|_| rejected("XMSS key not in head state"))?;
             envelope.verify_signature(&pubkey, &fork, ctx.genesis_validators_root, ctx.spec)
         }
+        // TODO(pq-das): verify PQ-DAS dual-mode envelope signature in Milestone 2/5.
+        SignedExecutionPayloadEnvelope::PqDas(_) => {
+            return Err(rejected("PQ-DAS envelope verification not implemented"));
+        }
     };
     if !is_valid {
         return Err(rejected("invalid signature against head state"));
@@ -610,6 +649,8 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                         ctx.spec,
                     )
                 }
+                // TODO(pq-das): verify PQ-DAS self-built envelope signature in Milestone 2/5.
+                SignedExecutionPayloadEnvelope::PqDas(_) => false,
             };
             (is_valid, opt_snapshot)
         } else {
@@ -637,6 +678,8 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                         Err(_) => false,
                     }
                 }
+                // TODO(pq-das): verify PQ-DAS builder envelope signature in Milestone 2/5.
+                SignedExecutionPayloadEnvelope::PqDas(_) => false,
             };
             (is_valid, Some(Box::new(snapshot)))
         };

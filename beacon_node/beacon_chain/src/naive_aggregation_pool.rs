@@ -100,7 +100,9 @@ impl AttestationKey {
                     slot,
                 })
             }
-            AttestationRef::Izar(_) => Err(Error::UnsupportedIzarAttestation),
+            AttestationRef::Izar(_) | AttestationRef::PqDas(_) => {
+                Err(Error::UnsupportedIzarAttestation)
+            }
         }
     }
 

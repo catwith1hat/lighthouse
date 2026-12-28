@@ -141,7 +141,9 @@ impl<E: EthSpec> AggregateAndProof<E> {
                 aggregate,
                 selection_proof: selection_proof.into(),
             })),
-            Attestation::Izar(_) => Err(AttestationError::IncorrectStateVariant),
+            Attestation::Izar(_) | Attestation::PqDas(_) => {
+                Err(AttestationError::IncorrectStateVariant)
+            }
         }
     }
 

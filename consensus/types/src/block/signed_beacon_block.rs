@@ -20,7 +20,7 @@ use crate::{
         BeaconBlockBellatrix, BeaconBlockBodyBellatrix, BeaconBlockBodyCapella,
         BeaconBlockBodyDeneb, BeaconBlockBodyElectra, BeaconBlockBodyFulu, BeaconBlockCapella,
         BeaconBlockDeneb, BeaconBlockElectra, BeaconBlockFulu, BeaconBlockGloas, BeaconBlockHeader,
-        BeaconBlockHeze, BeaconBlockIzar, BeaconBlockRef, BeaconBlockRefMut,
+        BeaconBlockHeze, BeaconBlockIzar, BeaconBlockPqDas, BeaconBlockRef, BeaconBlockRefMut,
         SignedBeaconBlockHeader, SignedBeaconBlockHeaderIzar,
     },
     core::{ChainSpec, Domain, Epoch, EthSpec, Hash256, SignedRoot, SigningData, Slot},
@@ -34,6 +34,7 @@ use crate::{
     fork::{Fork, ForkName, ForkVersionDecode, InconsistentFork, map_fork_name},
     kzg_ext::format_kzg_commitments,
     pq::{XmssPublicKey, XmssSignature, xmss_verify},
+    pq_das::{ConsensusSignature, SignedBeaconBlockHeaderPqDas},
     state::BeaconStateError,
 };
 
@@ -69,7 +70,7 @@ impl From<SignedBeaconBlockHash> for Hash256 {
 ///
 /// The signature is a BLS signature up to Heze, and an XMSS signature from Izar on.
 #[superstruct(
-    variants(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar),
+    variants(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas),
     variant_attributes(
         derive(
             Debug,
@@ -133,11 +134,16 @@ pub struct SignedBeaconBlock<E: EthSpec, Payload: AbstractExecPayload<E> = FullP
     pub message: BeaconBlockHeze<E, Payload>,
     #[superstruct(only(Izar), partial_getter(rename = "message_izar"))]
     pub message: BeaconBlockIzar<E, Payload>,
+    #[superstruct(only(PqDas), partial_getter(rename = "message_pq_das"))]
+    pub message: BeaconBlockPqDas<E, Payload>,
     #[superstruct(only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze))]
     pub signature: Signature,
     // [Modified in Izar]
     #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
     pub signature: XmssSignature,
+    // [Modified in PQ-DAS]
+    #[superstruct(only(PqDas), partial_getter(rename = "signature_pq_das"))]
+    pub signature: ConsensusSignature,
 }
 
 impl<E: EthSpec, Payload: AbstractExecPayload<E>> ForkVersionDecode
@@ -191,6 +197,31 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
         // signature depends on the fork of the message, which is only known once the message is
         // decoded: a BLS signature up to Heze, an XMSS signature from Izar on.
         let message_offset = ssz::read_offset(bytes)?;
+        if message_offset == 2 * ssz::BYTES_PER_LENGTH_OFFSET {
+            // Both `message` and `signature` are variable-length in PQ-DAS (`ConsensusSignature`).
+            let signature_offset = ssz::read_offset(
+                bytes
+                    .get(ssz::BYTES_PER_LENGTH_OFFSET..)
+                    .ok_or(ssz::DecodeError::OffsetIntoFixedPortion(message_offset))?,
+            )?;
+            let message_bytes = bytes
+                .get(message_offset..signature_offset)
+                .ok_or(ssz::DecodeError::OffsetOutOfBounds(signature_offset))?;
+            let signature_bytes = bytes
+                .get(signature_offset..)
+                .ok_or(ssz::DecodeError::OffsetOutOfBounds(signature_offset))?;
+            return match block_decoder(message_bytes)? {
+                BeaconBlock::PqDas(message) => {
+                    Ok(SignedBeaconBlock::PqDas(SignedBeaconBlockPqDas {
+                        message,
+                        signature: ConsensusSignature::from_ssz_bytes(signature_bytes)?,
+                    }))
+                }
+                _ => Err(ssz::DecodeError::BytesInvalid(
+                    "two-offset SignedBeaconBlock encoding is only valid for PQ-DAS".to_string(),
+                )),
+            };
+        }
         let message_bytes = bytes
             .get(message_offset..)
             .ok_or(ssz::DecodeError::OffsetOutOfBounds(message_offset))?;
@@ -205,6 +236,9 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
                 message,
                 signature: XmssSignature::from_ssz_bytes(signature_bytes)?,
             })),
+            BeaconBlock::PqDas(_) => Err(ssz::DecodeError::BytesInvalid(
+                "PQ-DAS SignedBeaconBlock must encode variable-length signature".to_string(),
+            )),
             message => Self::from_block(message, Signature::from_ssz_bytes(signature_bytes)?)
                 .map_err(|e| ssz::DecodeError::BytesInvalid(format!("{e:?}"))),
         }
@@ -214,6 +248,9 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
     pub fn with_empty_signature(block: BeaconBlock<E, Payload>) -> Result<Self, BeaconStateError> {
         match block {
             block @ BeaconBlock::Izar(_) => Self::from_block_izar(block, XmssSignature::empty()),
+            block @ BeaconBlock::PqDas(_) => {
+                Self::from_block_pq_das(block, ConsensusSignature::empty())
+            }
             block => Self::from_block(block, Signature::empty()),
         }
     }
@@ -270,7 +307,9 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
                 message,
                 signature,
             })),
-            BeaconBlock::Izar(_) => Err(BeaconStateError::IncorrectStateVariant),
+            BeaconBlock::Izar(_) | BeaconBlock::PqDas(_) => {
+                Err(BeaconStateError::IncorrectStateVariant)
+            }
         }
     }
 
@@ -295,7 +334,31 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
             | BeaconBlock::Electra(_)
             | BeaconBlock::Fulu(_)
             | BeaconBlock::Gloas(_)
-            | BeaconBlock::Heze(_) => Err(BeaconStateError::IncorrectStateVariant),
+            | BeaconBlock::Heze(_)
+            | BeaconBlock::PqDas(_) => Err(BeaconStateError::IncorrectStateVariant),
+        }
+    }
+
+    /// Create a new `SignedBeaconBlock` from a PQ-DAS `BeaconBlock` and a `ConsensusSignature`.
+    pub fn from_block_pq_das(
+        block: BeaconBlock<E, Payload>,
+        signature: ConsensusSignature,
+    ) -> Result<Self, BeaconStateError> {
+        match block {
+            BeaconBlock::PqDas(message) => Ok(SignedBeaconBlock::PqDas(SignedBeaconBlockPqDas {
+                message,
+                signature,
+            })),
+            BeaconBlock::Base(_)
+            | BeaconBlock::Altair(_)
+            | BeaconBlock::Bellatrix(_)
+            | BeaconBlock::Capella(_)
+            | BeaconBlock::Deneb(_)
+            | BeaconBlock::Electra(_)
+            | BeaconBlock::Fulu(_)
+            | BeaconBlock::Gloas(_)
+            | BeaconBlock::Heze(_)
+            | BeaconBlock::Izar(_) => Err(BeaconStateError::IncorrectStateVariant),
         }
     }
 
@@ -304,8 +367,8 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
     /// This is necessary to get a `&BeaconBlock` from a `SignedBeaconBlock` because
     /// `SignedBeaconBlock` only contains a `BeaconBlock` _variant_.
     ///
-    /// Returns an error for an Izar block, which carries an XMSS signature. Use `into_message` when
-    /// the signature is not needed.
+    /// Returns an error for an Izar or PQ-DAS block. Use `into_message` when the signature is not
+    /// needed.
     pub fn deconstruct(self) -> Result<(BeaconBlock<E, Payload>, Signature), BeaconStateError> {
         match self {
             SignedBeaconBlock::Base(block) => {
@@ -335,7 +398,9 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
             SignedBeaconBlock::Heze(block) => {
                 Ok((BeaconBlock::Heze(block.message), block.signature))
             }
-            SignedBeaconBlock::Izar(_) => Err(BeaconStateError::IncorrectStateVariant),
+            SignedBeaconBlock::Izar(_) | SignedBeaconBlock::PqDas(_) => {
+                Err(BeaconStateError::IncorrectStateVariant)
+            }
         }
     }
 
@@ -475,6 +540,18 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
     ) -> Result<SignedBeaconBlockHeaderIzar, BeaconStateError> {
         let signature = self.signature_izar()?.clone();
         Ok(SignedBeaconBlockHeaderIzar {
+            message: self.message().block_header(),
+            signature,
+        })
+    }
+
+    /// Produce a `ConsensusSignature`-signed beacon block header corresponding to this PQ-DAS block.
+    #[instrument(level = "debug", skip_all)]
+    pub fn signed_block_header_pq_das(
+        &self,
+    ) -> Result<SignedBeaconBlockHeaderPqDas, BeaconStateError> {
+        let signature = self.signature_pq_das()?.clone();
+        Ok(SignedBeaconBlockHeaderPqDas {
             message: self.message().block_header(),
             signature,
         })
@@ -757,6 +834,18 @@ impl<E: EthSpec> From<SignedBeaconBlockIzar<E, BlindedPayload<E>>>
     }
 }
 
+impl<E: EthSpec> From<SignedBeaconBlockPqDas<E, BlindedPayload<E>>>
+    for SignedBeaconBlockPqDas<E, FullPayload<E>>
+{
+    fn from(signed_block: SignedBeaconBlockPqDas<E, BlindedPayload<E>>) -> Self {
+        let SignedBeaconBlockPqDas { message, signature } = signed_block;
+        SignedBeaconBlockPqDas {
+            message: message.into(),
+            signature,
+        }
+    }
+}
+
 impl<E: EthSpec> SignedBeaconBlock<E, BlindedPayload<E>> {
     pub fn try_into_full_block(
         self,
@@ -783,6 +872,7 @@ impl<E: EthSpec> SignedBeaconBlock<E, BlindedPayload<E>> {
             (SignedBeaconBlock::Gloas(block), _) => SignedBeaconBlock::Gloas(block.into()),
             (SignedBeaconBlock::Heze(block), _) => SignedBeaconBlock::Heze(block.into()),
             (SignedBeaconBlock::Izar(block), _) => SignedBeaconBlock::Izar(block.into()),
+            (SignedBeaconBlock::PqDas(block), _) => SignedBeaconBlock::PqDas(block.into()),
             // avoid wildcard matching forks so that compiler will
             // direct us here when a new fork has been added
             (SignedBeaconBlock::Bellatrix(_), _) => return None,
@@ -833,6 +923,7 @@ impl_blinding!(SignedBeaconBlockFulu);
 impl_blinding!(SignedBeaconBlockGloas);
 impl_blinding!(SignedBeaconBlockHeze);
 impl_blinding!(SignedBeaconBlockIzar);
+impl_blinding!(SignedBeaconBlockPqDas);
 
 // We can blind blocks with payloads by converting the payload into a header.
 //
@@ -1040,6 +1131,7 @@ mod test {
         chain_spec.gloas_fork_epoch = Some(Epoch::new(7));
         chain_spec.heze_fork_epoch = Some(Epoch::new(8));
         chain_spec.izar_fork_epoch = Some(Epoch::new(9));
+        chain_spec.pq_das_fork_epoch = Some(Epoch::new(10));
 
         // check that we have all forks covered
         assert!(chain_spec.fork_epoch(ForkName::latest()).is_some());

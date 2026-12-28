@@ -1,12 +1,14 @@
 use crate::{
     Address, BeaconState, BeaconStateError, BlockAccessList, ChainSpec, Domain, Epoch, EthSpec,
     ExecutionBlockHash, ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas,
-    ExecutionPayloadEnvelopeIzar, ExecutionPayloadEnvelopeRef, ExecutionPayloadEnvelopeRefMut,
-    ExecutionPayloadGloas, ExecutionRequestsGloas, ExecutionRequestsIzar, ExecutionRequestsRef,
-    Fork, ForkName, ForkVersionDecode, Hash256, ProgressiveTransactions, ProgressiveWithdrawals,
-    SignedRoot, Slot, Uint256,
+    ExecutionPayloadEnvelopeIzar, ExecutionPayloadEnvelopePqDas, ExecutionPayloadEnvelopeRef,
+    ExecutionPayloadEnvelopeRefMut, ExecutionPayloadGloas, ExecutionRequestsGloas,
+    ExecutionRequestsIzar, ExecutionRequestsPqDas, ExecutionRequestsRef, Fork, ForkName,
+    ForkVersionDecode, Hash256, ProgressiveTransactions, ProgressiveWithdrawals, SignedRoot, Slot,
+    Uint256,
     consts::gloas::BUILDER_INDEX_SELF_BUILD,
     pq::{XmssPublicKey, XmssSignature, xmss_verify},
+    pq_das::ConsensusSignature,
 };
 use bls::{PublicKey, Signature};
 use context_deserialize::{ContextDeserialize, context_deserialize};
@@ -24,7 +26,7 @@ use tree_hash_derive::TreeHash;
 /// The `Gloas` variant, used from Gloas through Heze, carries a BLS signature. The `Izar` variant
 /// carries an XMSS signature.
 #[superstruct(
-    variants(Gloas, Izar),
+    variants(Gloas, Izar, PqDas),
     variant_attributes(
         derive(
             Debug,
@@ -72,11 +74,16 @@ pub struct SignedExecutionPayloadEnvelope<E: EthSpec> {
     pub message: ExecutionPayloadEnvelopeGloas<E>,
     #[superstruct(only(Izar), partial_getter(rename = "message_izar"))]
     pub message: ExecutionPayloadEnvelopeIzar<E>,
+    #[superstruct(only(PqDas), partial_getter(rename = "message_pq_das"))]
+    pub message: ExecutionPayloadEnvelopePqDas<E>,
     #[superstruct(only(Gloas))]
     pub signature: Signature,
     // [Modified in Izar]
     #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
     pub signature: XmssSignature,
+    // [Modified in PQ-DAS]
+    #[superstruct(only(PqDas), partial_getter(rename = "signature_pq_das"))]
+    pub signature: ConsensusSignature,
 }
 
 impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for SignedExecutionPayloadEnvelope<E> {
@@ -84,7 +91,11 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for SignedExecutionPaylo
     where
         D: Deserializer<'de>,
     {
-        if context.izar_enabled() {
+        if context.pq_das_enabled() {
+            SignedExecutionPayloadEnvelopePqDas::<E>::deserialize(deserializer)
+                .map_err(serde::de::Error::custom)
+                .map(Self::PqDas)
+        } else if context.izar_enabled() {
             SignedExecutionPayloadEnvelopeIzar::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
                 .map(Self::Izar)
@@ -114,6 +125,9 @@ impl<E: EthSpec> ForkVersionDecode for SignedExecutionPayloadEnvelope<E> {
             }
             ForkName::Izar => {
                 SignedExecutionPayloadEnvelopeIzar::from_ssz_bytes(bytes).map(Self::Izar)
+            }
+            ForkName::PqDas => {
+                SignedExecutionPayloadEnvelopePqDas::from_ssz_bytes(bytes).map(Self::PqDas)
             }
         }
     }
@@ -320,6 +334,26 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeIzar<E> {
     }
 }
 
+impl<E: EthSpec> SignedExecutionPayloadEnvelopePqDas<E> {
+    /// Returns the minimum SSZ-encoded size (all variable-length fields empty).
+    pub fn min_size() -> usize {
+        Self {
+            message: ExecutionPayloadEnvelopePqDas::empty(),
+            signature: ConsensusSignature::empty(),
+        }
+        .as_ssz_bytes()
+        .len()
+    }
+
+    pub fn slot(&self) -> Slot {
+        self.message.slot()
+    }
+
+    pub fn epoch(&self) -> Epoch {
+        self.slot().epoch(E::slots_per_epoch())
+    }
+}
+
 /// The fixed fields of a Gloas execution payload.
 ///
 /// Together with the body returned by `engine_getPayloadBodiesByHashV2`, these fields can be used
@@ -437,7 +471,7 @@ impl<E: EthSpec> ExecutionPayloadHeaderGloas<E> {
 /// Each variant is the summary of the variant of `SignedExecutionPayloadEnvelope` with its
 /// name.
 #[superstruct(
-    variants(Gloas, Izar),
+    variants(Gloas, Izar, PqDas),
     variant_attributes(derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)),
     cast_error(
         ty = "BeaconStateError",
@@ -457,6 +491,8 @@ pub struct SignedExecutionPayloadEnvelopeSummary<E: EthSpec> {
     pub execution_requests: ExecutionRequestsGloas<E>,
     #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
     pub execution_requests: ExecutionRequestsIzar<E>,
+    #[superstruct(only(PqDas), partial_getter(rename = "execution_requests_pq_das"))]
+    pub execution_requests: ExecutionRequestsPqDas<E>,
     #[superstruct(getter(copy))]
     pub builder_index: u64,
     #[superstruct(getter(copy))]
@@ -467,6 +503,8 @@ pub struct SignedExecutionPayloadEnvelopeSummary<E: EthSpec> {
     pub signature: Signature,
     #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
     pub signature: XmssSignature,
+    #[superstruct(only(PqDas), partial_getter(rename = "signature_pq_das"))]
+    pub signature: ConsensusSignature,
 }
 
 impl<E: EthSpec> Decode for SignedExecutionPayloadEnvelopeSummary<E> {
@@ -485,11 +523,15 @@ impl<E: EthSpec> Decode for SignedExecutionPayloadEnvelopeSummary<E> {
             .or_else(|gloas_error| {
                 SignedExecutionPayloadEnvelopeSummaryIzar::from_ssz_bytes(bytes)
                     .map(Self::Izar)
-                    .map_err(|izar_error| {
-                        ssz::DecodeError::BytesInvalid(format!(
-                            "neither variant of SignedExecutionPayloadEnvelopeSummary: \
-                             Gloas: {gloas_error:?}, Izar: {izar_error:?}"
-                        ))
+                    .or_else(|izar_error| {
+                        SignedExecutionPayloadEnvelopeSummaryPqDas::from_ssz_bytes(bytes)
+                            .map(Self::PqDas)
+                            .map_err(|pq_das_error| {
+                                ssz::DecodeError::BytesInvalid(format!(
+                                    "neither variant of SignedExecutionPayloadEnvelopeSummary: \
+                                     Gloas: {gloas_error:?}, Izar: {izar_error:?}, PqDas: {pq_das_error:?}"
+                                ))
+                            })
                     })
             })
     }
@@ -520,6 +562,16 @@ impl<E: EthSpec> From<&SignedExecutionPayloadEnvelope<E>>
                     signature: envelope.signature.clone(),
                 })
             }
+            SignedExecutionPayloadEnvelope::PqDas(envelope) => {
+                Self::PqDas(SignedExecutionPayloadEnvelopeSummaryPqDas {
+                    payload_header: (&envelope.message.payload).into(),
+                    execution_requests: envelope.message.execution_requests.clone(),
+                    builder_index: envelope.message.builder_index,
+                    beacon_block_root: envelope.message.beacon_block_root,
+                    parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                    signature: envelope.signature.clone(),
+                })
+            }
         }
     }
 }
@@ -530,6 +582,7 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
         match self {
             Self::Gloas(summary) => ExecutionRequestsRef::Gloas(&summary.execution_requests),
             Self::Izar(summary) => ExecutionRequestsRef::Izar(&summary.execution_requests),
+            Self::PqDas(summary) => ExecutionRequestsRef::PqDas(&summary.execution_requests),
         }
     }
 
@@ -576,6 +629,23 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
                 );
                 SignedExecutionPayloadEnvelope::Izar(SignedExecutionPayloadEnvelopeIzar {
                     message: ExecutionPayloadEnvelopeIzar {
+                        payload,
+                        execution_requests: summary.execution_requests,
+                        builder_index: summary.builder_index,
+                        beacon_block_root: summary.beacon_block_root,
+                        parent_beacon_block_root: summary.parent_beacon_block_root,
+                    },
+                    signature: summary.signature,
+                })
+            }
+            Self::PqDas(summary) => {
+                let payload = summary.payload_header.into_payload(
+                    transactions,
+                    withdrawals,
+                    block_access_list,
+                );
+                SignedExecutionPayloadEnvelope::PqDas(SignedExecutionPayloadEnvelopePqDas {
+                    message: ExecutionPayloadEnvelopePqDas {
                         payload,
                         execution_requests: summary.execution_requests,
                         builder_index: summary.builder_index,

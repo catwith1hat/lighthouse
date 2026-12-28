@@ -475,6 +475,11 @@ pub fn build_new_payload_request<'a, E: EthSpec, P: types::AbstractExecPayload<E
                 execution_requests: &envelope.message.execution_requests,
             })
         }
+        SignedExecutionPayloadEnvelope::PqDas(_) => {
+            return Err(EnvelopeError::BeaconChainError(Box::new(
+                BeaconChainError::from(types::BeaconStateError::IncorrectStateVariant),
+            )));
+        }
     })
 }
 

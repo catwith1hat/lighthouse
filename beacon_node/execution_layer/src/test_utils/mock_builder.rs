@@ -475,7 +475,7 @@ impl<E: EthSpec> MockBuilder<E> {
                 // TODO(heze) Check if this is how we want to do error handling for heze
                 return Err("invalid fork".to_string());
             }
-            SignedBlindedBeaconBlock::Izar(_) => {
+            SignedBlindedBeaconBlock::Izar(_) | SignedBlindedBeaconBlock::PqDas(_) => {
                 return Err("invalid fork".to_string());
             }
         };
@@ -595,7 +595,7 @@ impl<E: EthSpec> MockBuilder<E> {
                         // TODO(heze) Check if this is how we want to do error handling for heze
                         return Err("invalid fork".to_string());
                     }
-                    ForkName::Izar => {
+                    ForkName::Izar | ForkName::PqDas => {
                         return Err("invalid fork".to_string());
                     }
                     ForkName::Fulu => BuilderBid::Fulu(BuilderBidFulu {
@@ -925,7 +925,7 @@ impl<E: EthSpec> MockBuilder<E> {
                 None,
                 None,
             ),
-            ForkName::Gloas | ForkName::Heze | ForkName::Izar => PayloadAttributes::new(
+            ForkName::Gloas | ForkName::Heze | ForkName::Izar | ForkName::PqDas => PayloadAttributes::new(
                 timestamp,
                 *prev_randao,
                 fee_recipient,

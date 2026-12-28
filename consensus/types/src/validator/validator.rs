@@ -11,6 +11,7 @@ use tree_hash_derive::TreeHash;
 use xmss::XmssPublicKey;
 
 use crate::{
+    Bytes40,
     attestation::Checkpoint,
     core::{Address, ChainSpec, Epoch, EthSpec, Hash256},
     fork::ForkName,
@@ -39,6 +40,18 @@ pub struct Validator {
     #[tree_hash(skip_hashing)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     pub vrf_root: VrfRoot,
+    /// The validator's leanXMSS public key (zero before PQ activation in `pq_das`).
+    #[serde(skip)]
+    #[ssz(skip_serializing, skip_deserializing)]
+    #[tree_hash(skip_hashing)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    pub pq_pubkey: Bytes40,
+    /// Epoch at which the validator transitions to post-quantum mode in `pq_das`.
+    #[serde(skip)]
+    #[ssz(skip_serializing, skip_deserializing)]
+    #[tree_hash(skip_hashing)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    pub pq_activation_epoch: Option<Epoch>,
     #[serde(skip)]
     #[ssz(skip_serializing, skip_deserializing)]
     #[tree_hash(skip_hashing)]
@@ -76,6 +89,8 @@ impl Validator {
         let mut validator = Validator {
             pubkey,
             vrf_root: VrfRoot::ZERO,
+            pq_pubkey: Bytes40::ZERO,
+            pq_activation_epoch: None,
             version: 0,
             execution_address: Address::ZERO,
             max_effective_balance: 0,
@@ -115,6 +130,21 @@ impl Validator {
     /// `XMSS_DEPOSIT_PREFIX`.
     pub fn xmss_pubkey(&self) -> XmssPublicKey {
         pubkey_xmss_bytes(&self.pubkey)
+    }
+
+    /// Returns `true` if the validator operates in post-quantum mode at `epoch` (`pq_das`).
+    pub fn is_pq_validator(&self, epoch: Epoch) -> bool {
+        self.pq_activation_epoch.is_some_and(|e| e <= epoch)
+    }
+
+    /// Returns the validator's leanXMSS public key as an [`XmssPublicKey`].
+    pub fn pq_pubkey_xmss(&self) -> XmssPublicKey {
+        XmssPublicKey::from(self.pq_pubkey.0)
+    }
+
+    /// Returns `pq_activation_epoch`, or `FAR_FUTURE_EPOCH` (`u64::MAX`) when unset.
+    pub fn pq_activation_epoch_or_far_future(&self) -> Epoch {
+        self.pq_activation_epoch.unwrap_or(Epoch::from(u64::MAX))
     }
 
     /// Returns `true` if the validator is considered active at some epoch.
@@ -370,6 +400,8 @@ impl Default for Validator {
         Self {
             pubkey: PublicKeyBytes::empty(),
             vrf_root: VrfRoot::ZERO,
+            pq_pubkey: Bytes40::ZERO,
+            pq_activation_epoch: None,
             version: 0,
             execution_address: Address::ZERO,
             max_effective_balance: 0,
@@ -451,6 +483,8 @@ impl From<ValidatorIzarContainer> for ValidatorIzar {
         Self(Validator {
             pubkey: xmss_deposit_pubkey(&container.pubkey),
             vrf_root: container.vrf_root,
+            pq_pubkey: Bytes40::ZERO,
+            pq_activation_epoch: None,
             version: container.version,
             execution_address: container.execution_address,
             max_effective_balance: container.max_effective_balance,
@@ -576,6 +610,192 @@ impl<'a> arbitrary::Arbitrary<'a> for ValidatorIzar {
     }
 }
 
+/// A validator as the `pq_das` state stores it: [`Validator`] with the SSZ encoding, tree hash
+/// and JSON of the `pq_das` progressive container (width 11, all fields active, 209 bytes).
+///
+/// Unlike Izar, `pq_das` retains the 48-byte BLS `pubkey` and stores `pq_pubkey`, `vrf_root` and
+/// `pq_activation_epoch` alongside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ValidatorPqDas(Validator);
+
+#[derive(Serialize, Deserialize, Encode, Decode, TreeHash)]
+#[serde(rename = "Validator", deny_unknown_fields)]
+#[tree_hash(
+    struct_behaviour = "progressive_container",
+    active_fields(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+)]
+struct ValidatorPqDasContainer {
+    pubkey: PublicKeyBytes,
+    withdrawal_credentials: Hash256,
+    #[serde(with = "serde_utils::quoted_u64")]
+    effective_balance: u64,
+    slashed: bool,
+    activation_eligibility_epoch: Epoch,
+    activation_epoch: Epoch,
+    exit_epoch: Epoch,
+    withdrawable_epoch: Epoch,
+    pq_pubkey: XmssPublicKey,
+    vrf_root: VrfRoot,
+    pq_activation_epoch: Epoch,
+}
+
+impl ValidatorPqDas {
+    pub fn into_validator(self) -> Validator {
+        self.0
+    }
+
+    fn to_container(&self) -> ValidatorPqDasContainer {
+        ValidatorPqDasContainer {
+            pubkey: self.pubkey,
+            withdrawal_credentials: self.withdrawal_credentials,
+            effective_balance: self.effective_balance,
+            slashed: self.slashed,
+            activation_eligibility_epoch: self.activation_eligibility_epoch,
+            activation_epoch: self.activation_epoch,
+            exit_epoch: self.exit_epoch,
+            withdrawable_epoch: self.withdrawable_epoch,
+            pq_pubkey: self.pq_pubkey_xmss(),
+            vrf_root: self.vrf_root,
+            pq_activation_epoch: self.pq_activation_epoch_or_far_future(),
+        }
+    }
+}
+
+impl From<ValidatorPqDasContainer> for ValidatorPqDas {
+    fn from(container: ValidatorPqDasContainer) -> Self {
+        Self(Validator {
+            pubkey: container.pubkey,
+            vrf_root: container.vrf_root,
+            pq_pubkey: Bytes40::from(container.pq_pubkey.to_bytes()),
+            pq_activation_epoch: (container.pq_activation_epoch != Epoch::from(u64::MAX))
+                .then_some(container.pq_activation_epoch),
+            version: 0,
+            execution_address: Address::ZERO,
+            max_effective_balance: 0,
+            withdrawal_credentials: container.withdrawal_credentials,
+            effective_balance: container.effective_balance,
+            slashed: container.slashed,
+            activation_eligibility_epoch: container.activation_eligibility_epoch,
+            activation_epoch: container.activation_epoch,
+            exit_epoch: container.exit_epoch,
+            withdrawable_epoch: container.withdrawable_epoch,
+        })
+    }
+}
+
+impl From<Validator> for ValidatorPqDas {
+    fn from(validator: Validator) -> Self {
+        Self(validator)
+    }
+}
+
+impl From<ValidatorPqDas> for Validator {
+    fn from(validator: ValidatorPqDas) -> Self {
+        validator.0
+    }
+}
+
+impl Deref for ValidatorPqDas {
+    type Target = Validator;
+
+    fn deref(&self) -> &Validator {
+        &self.0
+    }
+}
+
+impl DerefMut for ValidatorPqDas {
+    fn deref_mut(&mut self) -> &mut Validator {
+        &mut self.0
+    }
+}
+
+impl Serialize for ValidatorPqDas {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_container().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ValidatorPqDas {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        ValidatorPqDasContainer::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl<'de> ContextDeserialize<'de, ForkName> for ValidatorPqDas {
+    fn context_deserialize<D: Deserializer<'de>>(
+        deserializer: D,
+        _context: ForkName,
+    ) -> Result<Self, D::Error> {
+        Self::deserialize(deserializer)
+    }
+}
+
+impl Encode for ValidatorPqDas {
+    fn is_ssz_fixed_len() -> bool {
+        <ValidatorPqDasContainer as Encode>::is_ssz_fixed_len()
+    }
+
+    fn ssz_fixed_len() -> usize {
+        <ValidatorPqDasContainer as Encode>::ssz_fixed_len()
+    }
+
+    fn ssz_bytes_len(&self) -> usize {
+        <ValidatorPqDasContainer as Encode>::ssz_fixed_len()
+    }
+
+    fn ssz_append(&self, buf: &mut Vec<u8>) {
+        self.to_container().ssz_append(buf)
+    }
+}
+
+impl Decode for ValidatorPqDas {
+    fn is_ssz_fixed_len() -> bool {
+        <ValidatorPqDasContainer as Decode>::is_ssz_fixed_len()
+    }
+
+    fn ssz_fixed_len() -> usize {
+        <ValidatorPqDasContainer as Decode>::ssz_fixed_len()
+    }
+
+    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        ValidatorPqDasContainer::from_ssz_bytes(bytes).map(Self::from)
+    }
+}
+
+impl TreeHash for ValidatorPqDas {
+    fn tree_hash_type() -> TreeHashType {
+        <ValidatorPqDasContainer as TreeHash>::tree_hash_type()
+    }
+
+    fn tree_hash_packed_encoding(&self) -> PackedEncoding {
+        self.to_container().tree_hash_packed_encoding()
+    }
+
+    fn tree_hash_packing_factor() -> usize {
+        <ValidatorPqDasContainer as TreeHash>::tree_hash_packing_factor()
+    }
+
+    fn tree_hash_root(&self) -> TreeHashRoot {
+        self.to_container().tree_hash_root()
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for ValidatorPqDas {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let mut validator = Validator::arbitrary(u)?;
+        validator.pq_pubkey = Bytes40::from(XmssPublicKey::arbitrary(u)?.to_bytes());
+        validator.vrf_root = VrfRoot::arbitrary(u)?;
+        validator.pq_activation_epoch =
+            Option::<Epoch>::arbitrary(u)?.filter(|&e| e != Epoch::from(u64::MAX));
+        validator.version = 0;
+        validator.execution_address = Address::ZERO;
+        validator.max_effective_balance = 0;
+        Ok(Self(validator))
+    }
+}
+
 pub fn is_compounding_withdrawal_credential(
     withdrawal_credentials: Hash256,
     spec: &ChainSpec,
@@ -664,6 +884,8 @@ mod tests {
         Validator {
             pubkey: xmss_deposit_pubkey(&XmssPublicKey::from([0x11; 40])),
             vrf_root: VrfRoot::repeat_byte(0x22),
+            pq_pubkey: Bytes40::ZERO,
+            pq_activation_epoch: None,
             version: 2,
             withdrawal_credentials: Hash256::ZERO,
             execution_address: Address::repeat_byte(0x33),

@@ -19,18 +19,20 @@ use crate::{
     block::{
         BeaconBlockBodyAltair, BeaconBlockBodyBase, BeaconBlockBodyBellatrix,
         BeaconBlockBodyCapella, BeaconBlockBodyDeneb, BeaconBlockBodyElectra, BeaconBlockBodyFulu,
-        BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockBodyIzar, BeaconBlockBodyRef,
-        BeaconBlockBodyRefMut, BeaconBlockHeader, SignedBeaconBlock, SignedBeaconBlockHeader,
+        BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockBodyIzar, BeaconBlockBodyPqDas,
+        BeaconBlockBodyRef, BeaconBlockBodyRefMut, BeaconBlockHeader, SignedBeaconBlock,
+        SignedBeaconBlockHeader,
     },
     core::{ChainSpec, Domain, Epoch, EthSpec, Graffiti, Hash256, SignedRoot, Slot},
     deposit::{Deposit, DepositData},
     execution::{
         AbstractExecPayload, BlindedPayload, Eth1Data, ExecutionPayload, ExecutionRequestsElectra,
-        ExecutionRequestsGloas, ExecutionRequestsIzar, FullPayload,
+        ExecutionRequestsGloas, ExecutionRequestsIzar, ExecutionRequestsPqDas, FullPayload,
     },
     exit::{SignedVoluntaryExit, VoluntaryExit},
     fork::{Fork, ForkName, InconsistentFork, map_fork_name},
     pq::VrfProof,
+    pq_das::{RandaoRevealPqDas, SignedExecutionPayloadBidPqDas},
     slashing::{AttesterSlashingBase, ProposerSlashing},
     state::BeaconStateError,
     sync_committee::SyncAggregate,
@@ -38,7 +40,7 @@ use crate::{
 
 /// A block of the `BeaconChain`.
 #[superstruct(
-    variants(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar),
+    variants(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas),
     variant_attributes(
         derive(
             Debug,
@@ -109,6 +111,8 @@ pub struct BeaconBlock<E: EthSpec, Payload: AbstractExecPayload<E> = FullPayload
     pub body: BeaconBlockBodyHeze<E, Payload>,
     #[superstruct(only(Izar), partial_getter(rename = "body_izar"))]
     pub body: BeaconBlockBodyIzar<E, Payload>,
+    #[superstruct(only(PqDas), partial_getter(rename = "body_pq_das"))]
+    pub body: BeaconBlockBodyPqDas<E, Payload>,
 }
 
 pub type BlindedBeaconBlock<E> = BeaconBlock<E, BlindedPayload<E>>;
@@ -163,8 +167,9 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlock<E, Payload> {
     pub fn any_from_ssz_bytes(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
         // TODO(heze): decode Heze here once it diverges from Gloas. While the two variants are
         // SSZ-identical, trying Heze first would mis-tag every Gloas block as Heze.
-        BeaconBlockIzar::from_ssz_bytes(bytes)
-            .map(BeaconBlock::Izar)
+        BeaconBlockPqDas::from_ssz_bytes(bytes)
+            .map(BeaconBlock::PqDas)
+            .or_else(|_| BeaconBlockIzar::from_ssz_bytes(bytes).map(BeaconBlock::Izar))
             .or_else(|_| BeaconBlockGloas::from_ssz_bytes(bytes).map(BeaconBlock::Gloas))
             .or_else(|_| BeaconBlockFulu::from_ssz_bytes(bytes).map(BeaconBlock::Fulu))
             .or_else(|_| BeaconBlockElectra::from_ssz_bytes(bytes).map(BeaconBlock::Electra))
@@ -272,6 +277,7 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockRef<'a, E, Payl
             BeaconBlockRef::Gloas { .. } => ForkName::Gloas,
             BeaconBlockRef::Heze { .. } => ForkName::Heze,
             BeaconBlockRef::Izar { .. } => ForkName::Izar,
+            BeaconBlockRef::PqDas { .. } => ForkName::PqDas,
         }
     }
 
@@ -346,6 +352,14 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockRef<'a, E, Payl
                     .as_ref(),
             ),
             BeaconBlockRef::Izar(block) => Some(
+                block
+                    .body
+                    .signed_execution_payload_bid
+                    .message
+                    .blob_kzg_commitments
+                    .as_ref(),
+            ),
+            BeaconBlockRef::PqDas(block) => Some(
                 block
                     .body
                     .signed_execution_payload_bid
@@ -809,6 +823,36 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> EmptyBlock for BeaconBlockIzar
     }
 }
 
+impl<E: EthSpec, Payload: AbstractExecPayload<E>> EmptyBlock for BeaconBlockPqDas<E, Payload> {
+    /// Returns an empty PQ-DAS block to be used during genesis.
+    fn empty(spec: &ChainSpec) -> Self {
+        BeaconBlockPqDas {
+            slot: spec.genesis_slot,
+            proposer_index: 0,
+            parent_root: Hash256::zero(),
+            state_root: Hash256::zero(),
+            body: BeaconBlockBodyPqDas {
+                randao_reveal: RandaoRevealPqDas::empty(),
+                eth1_data: Eth1Data {
+                    deposit_root: Hash256::zero(),
+                    block_hash: Hash256::zero(),
+                    deposit_count: 0,
+                },
+                graffiti: Graffiti::default(),
+                proposer_slashings: ProgressiveVariableList::empty(),
+                attester_slashings: ProgressiveVariableList::empty(),
+                attestations: ProgressiveVariableList::empty(),
+                deposits: ProgressiveVariableList::empty(),
+                voluntary_exits: ProgressiveVariableList::empty(),
+                bls_to_execution_changes: ProgressiveVariableList::empty(),
+                signed_execution_payload_bid: SignedExecutionPayloadBidPqDas::empty(),
+                parent_execution_requests: ExecutionRequestsPqDas::default(),
+                _phantom: PhantomData,
+            },
+        }
+    }
+}
+
 // TODO(EIP-7732) Mark's branch had the following implementation but not sure if it's needed so will just add header below for reference
 // impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockEIP7732<E, Payload> {
 
@@ -871,6 +915,28 @@ impl<E: EthSpec> From<BeaconBlockIzar<E, BlindedPayload<E>>>
         } = block;
 
         BeaconBlockIzar {
+            slot,
+            proposer_index,
+            parent_root,
+            state_root,
+            body: body.into(),
+        }
+    }
+}
+
+impl<E: EthSpec> From<BeaconBlockPqDas<E, BlindedPayload<E>>>
+    for BeaconBlockPqDas<E, FullPayload<E>>
+{
+    fn from(block: BeaconBlockPqDas<E, BlindedPayload<E>>) -> Self {
+        let BeaconBlockPqDas {
+            slot,
+            proposer_index,
+            parent_root,
+            state_root,
+            body,
+        } = block;
+
+        BeaconBlockPqDas {
             slot,
             proposer_index,
             parent_root,
@@ -965,6 +1031,7 @@ impl_from!(BeaconBlockFulu, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: 
 impl_from!(BeaconBlockGloas, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyGloas<_, _>| body.into());
 impl_from!(BeaconBlockHeze, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyHeze<_, _>| body.into());
 impl_from!(BeaconBlockIzar, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyIzar<_, _>| body.into());
+impl_from!(BeaconBlockPqDas, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyPqDas<_, _>| body.into());
 
 // We can clone blocks with payloads to blocks without payloads, without cloning the payload.
 macro_rules! impl_clone_as_blinded {
@@ -1002,6 +1069,7 @@ impl_clone_as_blinded!(BeaconBlockFulu, <E, FullPayload<E>>, <E, BlindedPayload<
 impl_clone_as_blinded!(BeaconBlockGloas, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
 impl_clone_as_blinded!(BeaconBlockHeze, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
 impl_clone_as_blinded!(BeaconBlockIzar, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
+impl_clone_as_blinded!(BeaconBlockPqDas, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
 
 // A reference to a full beacon block can be cloned into a blinded beacon block, without cloning the
 // execution payload.

@@ -92,6 +92,8 @@ pub enum OpPoolError {
     /// The attestation is an Izar attestation. Its XMSS signatures do not aggregate, so the pool
     /// neither stores it nor packs it into blocks.
     UnsupportedIzarAttestation,
+    /// The attestation is a PQ-DAS attestation (unaggregated dual-crypto signatures).
+    UnsupportedPqDasAttestation,
 }
 
 #[derive(Default)]
@@ -652,7 +654,8 @@ impl<E: EthSpec> OperationPool<E> {
                 AttesterSlashing::Izar(slashing) => Some(slashing),
                 AttesterSlashing::Base(_)
                 | AttesterSlashing::Electra(_)
-                | AttesterSlashing::Gloas(_) => None,
+                | AttesterSlashing::Gloas(_)
+                | AttesterSlashing::PqDas(_) => None,
             })
             .collect::<Vec<_>>();
 

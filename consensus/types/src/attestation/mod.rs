@@ -23,7 +23,7 @@ pub use aggregate_and_proof::{
 };
 pub use attestation::{
     Attestation, AttestationBase, AttestationElectra, AttestationGloas, AttestationIzar,
-    AttestationOnDisk, AttestationRef, AttestationRefMut, AttestationRefOnDisk,
+    AttestationOnDisk, AttestationPqDas, AttestationRef, AttestationRefMut, AttestationRefOnDisk,
     Error as AttestationError, SingleAttestation, SingleAttestationIzar,
 };
 pub use attestation_data::AttestationData;
@@ -32,7 +32,7 @@ pub use beacon_committee::{BeaconCommittee, OwnedBeaconCommittee};
 pub use checkpoint::Checkpoint;
 pub use indexed_attestation::{
     IndexedAttestation, IndexedAttestationBase, IndexedAttestationElectra, IndexedAttestationGloas,
-    IndexedAttestationIzar, IndexedAttestationRef,
+    IndexedAttestationIzar, IndexedAttestationPqDas, IndexedAttestationRef,
 };
 pub use indexed_payload_attestation::IndexedPayloadAttestation;
 pub use participation_flags::ParticipationFlags;

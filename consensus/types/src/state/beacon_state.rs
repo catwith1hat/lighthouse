@@ -31,6 +31,7 @@ use crate::{
     block::{BeaconBlock, BeaconBlockHeader, SignedBeaconBlockHash},
     builder::{
         Builder, BuilderIndex, BuilderIzar, BuilderPendingPayment, BuilderPendingWithdrawal,
+        BuilderPqDas,
     },
     consolidation::PendingConsolidation,
     core::{ChainSpec, Domain, Epoch, EthSpec, Hash256, RelativeEpoch, RelativeEpochError, Slot},
@@ -48,15 +49,16 @@ use crate::{
         NEXT_SYNC_COMMITTEE_INDEX, NEXT_SYNC_COMMITTEE_INDEX_ELECTRA,
     },
     pq::{AttestingSet, AttestingSetIndices, AttestingValidators, VrfRoot, XmssPublicKey},
+    pq_das::AuditedSlot,
     state::{
-        BlockRootsIter, BuildersGloas, BuildersIzar, BuildersMut, BuildersRef, CommitteeCache,
-        EpochCache, EpochCacheError, ExitCache, HistoricalBatch, HistoricalSummary,
+        BlockRootsIter, BuildersGloas, BuildersIzar, BuildersMut, BuildersPqDas, BuildersRef,
+        CommitteeCache, EpochCache, EpochCacheError, ExitCache, HistoricalBatch, HistoricalSummary,
         ProgressiveBalancesCache, PubkeyCache, SlashingsCache, ValidatorCow, Validators,
-        ValidatorsGloas, ValidatorsIzar, ValidatorsMut, ValidatorsOwned, ValidatorsRef,
-        get_active_validator_indices,
+        ValidatorsGloas, ValidatorsIzar, ValidatorsMut, ValidatorsOwned, ValidatorsPqDas,
+        ValidatorsRef, get_active_validator_indices,
     },
     sync_committee::{SyncCommittee, SyncDuty},
-    validator::{Validator, ValidatorIzar},
+    validator::{Validator, ValidatorIzar, ValidatorPqDas},
     withdrawal::PendingPartialWithdrawal,
 };
 
@@ -296,7 +298,7 @@ impl From<BeaconStateHash> for Hash256 {
 /// https://github.com/sigp/milhouse/issues/43
 #[superstruct(
     variants(
-        Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar
+        Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas
     ),
     variant_attributes(
         derive(
@@ -488,6 +490,32 @@ impl From<BeaconStateHash> for Hash256 {
                     1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1
                 )
             )
+        ),
+        PqDas(
+            metastruct(
+                mappings(
+                    map_beacon_state_pq_das_fields(),
+                    map_beacon_state_pq_das_tree_list_fields(mutable, fallible, groups(tree_lists)),
+                    map_beacon_state_pq_das_tree_list_fields_immutable(groups(tree_lists)),
+                ),
+                bimappings(bimap_beacon_state_pq_das_tree_list_fields(
+                    other_type = "BeaconStatePqDas",
+                    self_mutable,
+                    fallible,
+                    groups(tree_lists)
+                )),
+                num_fields(all()),
+            ),
+            // `active_fields(width=57, gaps=(22, 23))`: Gloas fields without sync committees
+            // (22, 23), plus 11 PQ-DAS fields (46..=56).
+            tree_hash(
+                struct_behaviour = "progressive_container",
+                active_fields(
+                    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1,
+                    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                    1, 1, 1, 1, 1
+                )
+            )
         )
     ),
     cast_error(
@@ -543,14 +571,14 @@ where
     pub historical_roots: List<Hash256, E::HistoricalRootsLimit>,
 
     // Ethereum 1.0 chain data, removed in Izar (EIP-8015)
-    #[superstruct(only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, PqDas))]
     #[metastruct(exclude_from(tree_lists))]
     pub eth1_data: Eth1Data,
-    #[superstruct(only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, PqDas))]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     pub eth1_data_votes: List<Eth1Data, E::SlotsPerEth1VotingPeriod>,
     #[superstruct(
-        only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze),
+        only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, PqDas),
         partial_getter(copy)
     )]
     #[metastruct(exclude_from(tree_lists))]
@@ -574,6 +602,12 @@ where
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     #[superstruct(only(Izar), partial_getter(rename = "validators_progressive_izar"))]
     pub validators: ValidatorsIzar,
+    /// The validators of PQ-DAS keep their BLS pubkey and add `pq_pubkey`, `vrf_root` and
+    /// `pq_activation_epoch`.
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(PqDas), partial_getter(rename = "validators_progressive_pq_das"))]
+    pub validators: ValidatorsPqDas,
     #[serde(with = "ssz_types::serde_utils::quoted_u64_var_list")]
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
@@ -586,7 +620,7 @@ where
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     #[superstruct(
-        only(Gloas, Heze, Izar),
+        only(Gloas, Heze, Izar, PqDas),
         partial_getter(rename = "balances_progressive")
     )]
     pub balances: BalancesGloas,
@@ -618,7 +652,7 @@ where
     pub previous_epoch_participation: List<ParticipationFlags, E::ValidatorRegistryLimit>,
     #[compare_fields(as_iter)]
     #[superstruct(
-        only(Gloas, Heze, Izar),
+        only(Gloas, Heze, Izar, PqDas),
         partial_getter(rename = "previous_epoch_participation_progressive")
     )]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
@@ -630,7 +664,7 @@ where
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     pub current_epoch_participation: List<ParticipationFlags, E::ValidatorRegistryLimit>,
     #[superstruct(
-        only(Gloas, Heze, Izar),
+        only(Gloas, Heze, Izar, PqDas),
         partial_getter(rename = "current_epoch_participation_progressive")
     )]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
@@ -660,7 +694,7 @@ where
     pub inactivity_scores: List<u64, E::ValidatorRegistryLimit>,
     #[serde(with = "ssz_types::serde_utils::quoted_u64_var_list")]
     #[superstruct(
-        only(Gloas, Heze, Izar),
+        only(Gloas, Heze, Izar, PqDas),
         partial_getter(rename = "inactivity_scores_progressive")
     )]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
@@ -706,50 +740,50 @@ where
     #[metastruct(exclude_from(tree_lists))]
     pub latest_execution_payload_header: ExecutionPayloadHeaderFulu<E>,
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(only(Gloas, Heze, Izar))]
+    #[superstruct(only(Gloas, Heze, Izar, PqDas))]
     #[metastruct(exclude_from(tree_lists))]
     pub latest_block_hash: ExecutionBlockHash,
     #[superstruct(
-        only(Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar),
+        only(Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas),
         partial_getter(copy)
     )]
     #[serde(with = "serde_utils::quoted_u64")]
     #[metastruct(exclude_from(tree_lists))]
     pub next_withdrawal_index: u64,
     #[superstruct(
-        only(Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar),
+        only(Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas),
         partial_getter(copy)
     )]
     #[serde(with = "serde_utils::quoted_u64")]
     #[metastruct(exclude_from(tree_lists))]
     pub next_withdrawal_validator_index: u64,
     // Deep history valid from Capella onwards.
-    #[superstruct(only(Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar))]
+    #[superstruct(only(Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas))]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     pub historical_summaries: List<HistoricalSummary, E::HistoricalRootsLimit>,
 
     // Electra
     // Removed in Izar (EIP-8015)
-    #[superstruct(only(Electra, Fulu, Gloas, Heze), partial_getter(copy))]
+    #[superstruct(only(Electra, Fulu, Gloas, Heze, PqDas), partial_getter(copy))]
     #[metastruct(exclude_from(tree_lists))]
     #[serde(with = "serde_utils::quoted_u64")]
     pub deposit_requests_start_index: u64,
-    #[superstruct(only(Electra, Fulu, Gloas, Heze, Izar), partial_getter(copy))]
+    #[superstruct(only(Electra, Fulu, Gloas, Heze, Izar, PqDas), partial_getter(copy))]
     #[metastruct(exclude_from(tree_lists))]
     #[serde(with = "serde_utils::quoted_u64")]
     pub deposit_balance_to_consume: u64,
-    #[superstruct(only(Electra, Fulu, Gloas, Heze, Izar), partial_getter(copy))]
+    #[superstruct(only(Electra, Fulu, Gloas, Heze, Izar, PqDas), partial_getter(copy))]
     #[metastruct(exclude_from(tree_lists))]
     #[serde(with = "serde_utils::quoted_u64")]
     pub exit_balance_to_consume: u64,
-    #[superstruct(only(Electra, Fulu, Gloas, Heze, Izar), partial_getter(copy))]
+    #[superstruct(only(Electra, Fulu, Gloas, Heze, Izar, PqDas), partial_getter(copy))]
     #[metastruct(exclude_from(tree_lists))]
     pub earliest_exit_epoch: Epoch,
-    #[superstruct(only(Electra, Fulu, Gloas, Heze, Izar), partial_getter(copy))]
+    #[superstruct(only(Electra, Fulu, Gloas, Heze, Izar, PqDas), partial_getter(copy))]
     #[metastruct(exclude_from(tree_lists))]
     #[serde(with = "serde_utils::quoted_u64")]
     pub consolidation_balance_to_consume: u64,
-    #[superstruct(only(Electra, Fulu, Gloas, Heze, Izar), partial_getter(copy))]
+    #[superstruct(only(Electra, Fulu, Gloas, Heze, Izar, PqDas), partial_getter(copy))]
     #[metastruct(exclude_from(tree_lists))]
     pub earliest_consolidation_epoch: Epoch,
     #[compare_fields(as_iter)]
@@ -759,7 +793,7 @@ where
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     #[superstruct(
-        only(Gloas, Heze, Izar),
+        only(Gloas, Heze, Izar, PqDas),
         partial_getter(rename = "pending_deposits_progressive")
     )]
     pub pending_deposits: ProgressiveList<PendingDeposit>,
@@ -774,7 +808,7 @@ where
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     #[superstruct(
-        only(Gloas, Heze, Izar),
+        only(Gloas, Heze, Izar, PqDas),
         partial_getter(rename = "pending_partial_withdrawals_progressive")
     )]
     pub pending_partial_withdrawals: ProgressiveList<PendingPartialWithdrawal>,
@@ -788,7 +822,7 @@ where
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     #[superstruct(
-        only(Gloas, Heze, Izar),
+        only(Gloas, Heze, Izar, PqDas),
         partial_getter(rename = "pending_consolidations_progressive")
     )]
     pub pending_consolidations: ProgressiveList<PendingConsolidation>,
@@ -796,7 +830,7 @@ where
     // Fulu
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(only(Fulu, Gloas, Heze, Izar))]
+    #[superstruct(only(Fulu, Gloas, Heze, Izar, PqDas))]
     #[serde(with = "ssz_types::serde_utils::quoted_u64_fixed_vec")]
     pub proposer_lookahead: Vector<u64, E::ProposerLookaheadSlots>,
     // Gloas
@@ -809,35 +843,40 @@ where
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     #[superstruct(only(Izar), partial_getter(rename = "builders_progressive_izar"))]
     pub builders: BuildersIzar,
+    /// The builders of PQ-DAS keep their BLS pubkey and add `pq_pubkey` and `pq_activation_epoch`.
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(PqDas), partial_getter(rename = "builders_progressive_pq_das"))]
+    pub builders: BuildersPqDas,
 
     #[metastruct(exclude_from(tree_lists))]
     #[serde(with = "serde_utils::quoted_u64")]
-    #[superstruct(only(Gloas, Heze, Izar), partial_getter(copy))]
+    #[superstruct(only(Gloas, Heze, Izar, PqDas), partial_getter(copy))]
     pub next_withdrawal_builder_index: BuilderIndex,
 
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(only(Gloas, Heze, Izar))]
+    #[superstruct(only(Gloas, Heze, Izar, PqDas))]
     #[metastruct(exclude_from(tree_lists))]
     pub execution_payload_availability: BitVector<E::SlotsPerHistoricalRoot>,
 
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(only(Gloas, Heze, Izar))]
+    #[superstruct(only(Gloas, Heze, Izar, PqDas))]
     pub builder_pending_payments: Vector<BuilderPendingPayment, E::BuilderPendingPaymentsLimit>,
 
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(only(Gloas, Heze, Izar))]
+    #[superstruct(only(Gloas, Heze, Izar, PqDas))]
     pub builder_pending_withdrawals: ProgressiveList<BuilderPendingWithdrawal>,
 
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(only(Gloas, Heze, Izar))]
+    #[superstruct(only(Gloas, Heze, Izar, PqDas))]
     #[metastruct(exclude_from(tree_lists))]
     pub latest_execution_payload_bid: ExecutionPayloadBid<E>,
 
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(only(Gloas, Heze, Izar))]
+    #[superstruct(only(Gloas, Heze, Izar, PqDas))]
     pub payload_expected_withdrawals: ProgressiveList<Withdrawal>,
 
     #[compare_fields(as_iter)]
@@ -851,6 +890,12 @@ where
     #[superstruct(only(Izar), partial_getter(rename = "ptc_window_izar"))]
     #[serde(with = "ssz_types::serde_utils::vec_of_quoted_u64_fixed_vec")]
     pub ptc_window: Vector<FixedVector<u64, E::PtcSizeIzar>, E::PtcWindowLength>,
+    /// The payload timeliness committees have `PTC_SIZE_PQ_DAS` members in PQ-DAS.
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(PqDas), partial_getter(rename = "ptc_window_pq_das"))]
+    #[serde(with = "ssz_types::serde_utils::vec_of_quoted_u64_fixed_vec")]
+    pub ptc_window: Vector<FixedVector<u64, E::PtcSizePqDas>, E::PtcWindowLength>,
 
     // Izar
     /// The attesting sets of the previous, current and next epochs, each at the position of
@@ -864,6 +909,55 @@ where
     #[metastruct(exclude_from(tree_lists))]
     #[serde(with = "serde_utils::quoted_u64")]
     pub core_entry_balance: u64,
+
+    // PQ-DAS (fields 46..=56)
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(PqDas))]
+    #[metastruct(exclude_from(tree_lists))]
+    pub audited_slots: FixedVector<AuditedSlot, E::AuditedSlotsLength>,
+    #[cfg_attr(
+        feature = "arbitrary",
+        arbitrary(value = ssz::ProgressiveBitList::with_capacity(0))
+    )]
+    #[superstruct(only(PqDas))]
+    #[metastruct(exclude_from(tree_lists))]
+    pub previous_round_target_votes: ssz::ProgressiveBitList,
+    #[cfg_attr(
+        feature = "arbitrary",
+        arbitrary(value = ssz::ProgressiveBitList::with_capacity(0))
+    )]
+    #[superstruct(only(PqDas))]
+    #[metastruct(exclude_from(tree_lists))]
+    pub current_round_target_votes: ssz::ProgressiveBitList,
+    #[superstruct(only(PqDas), partial_getter(copy))]
+    #[metastruct(exclude_from(tree_lists))]
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub current_ffg_round: u64,
+    #[superstruct(only(PqDas), partial_getter(copy))]
+    #[metastruct(exclude_from(tree_lists))]
+    pub previous_round_start_epoch: Epoch,
+    #[superstruct(only(PqDas), partial_getter(copy))]
+    #[metastruct(exclude_from(tree_lists))]
+    pub current_round_start_epoch: Epoch,
+    #[superstruct(only(PqDas), partial_getter(copy))]
+    #[metastruct(exclude_from(tree_lists))]
+    pub previous_round_target_root: Hash256,
+    #[superstruct(only(PqDas), partial_getter(copy))]
+    #[metastruct(exclude_from(tree_lists))]
+    pub current_round_target_root: Hash256,
+    #[superstruct(only(PqDas), partial_getter(copy))]
+    #[metastruct(exclude_from(tree_lists))]
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub previous_justified_round: u64,
+    #[superstruct(only(PqDas), partial_getter(copy))]
+    #[metastruct(exclude_from(tree_lists))]
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub current_justified_round: u64,
+    #[superstruct(only(PqDas), partial_getter(copy))]
+    #[metastruct(exclude_from(tree_lists))]
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub finalized_round: u64,
 
     // Caching (not in the spec)
     #[serde(skip_serializing, skip_deserializing)]
@@ -977,6 +1071,7 @@ impl<E: EthSpec> BeaconState<E> {
             Self::Gloas(state) => ValidatorsRef::Progressive(&state.validators),
             Self::Heze(state) => ValidatorsRef::Progressive(&state.validators),
             Self::Izar(state) => ValidatorsRef::ProgressiveIzar(&state.validators),
+            Self::PqDas(state) => ValidatorsRef::ProgressivePqDas(&state.validators),
         }
     }
 
@@ -992,6 +1087,7 @@ impl<E: EthSpec> BeaconState<E> {
             Self::Gloas(state) => ValidatorsMut::Progressive(&mut state.validators),
             Self::Heze(state) => ValidatorsMut::Progressive(&mut state.validators),
             Self::Izar(state) => ValidatorsMut::ProgressiveIzar(&mut state.validators),
+            Self::PqDas(state) => ValidatorsMut::ProgressivePqDas(&mut state.validators),
         }
     }
 
@@ -1002,6 +1098,7 @@ impl<E: EthSpec> BeaconState<E> {
             Self::Gloas(state) => Ok(BuildersRef::Progressive(&state.builders)),
             Self::Heze(state) => Ok(BuildersRef::Progressive(&state.builders)),
             Self::Izar(state) => Ok(BuildersRef::ProgressiveIzar(&state.builders)),
+            Self::PqDas(state) => Ok(BuildersRef::ProgressivePqDas(&state.builders)),
             Self::Base(_)
             | Self::Altair(_)
             | Self::Bellatrix(_)
@@ -1017,6 +1114,7 @@ impl<E: EthSpec> BeaconState<E> {
             Self::Gloas(state) => Ok(BuildersMut::Progressive(&mut state.builders)),
             Self::Heze(state) => Ok(BuildersMut::Progressive(&mut state.builders)),
             Self::Izar(state) => Ok(BuildersMut::ProgressiveIzar(&mut state.builders)),
+            Self::PqDas(state) => Ok(BuildersMut::ProgressivePqDas(&mut state.builders)),
             Self::Base(_)
             | Self::Altair(_)
             | Self::Bellatrix(_)
@@ -1039,6 +1137,10 @@ impl<E: EthSpec> BeaconState<E> {
                 state.builders =
                     ProgressiveList::try_from_iter(iter.into_iter().map(BuilderIzar::from))?
             }
+            Self::PqDas(state) => {
+                state.builders =
+                    ProgressiveList::try_from_iter(iter.into_iter().map(BuilderPqDas::from))?
+            }
             Self::Base(_)
             | Self::Altair(_)
             | Self::Bellatrix(_)
@@ -1056,7 +1158,7 @@ impl<E: EthSpec> BeaconState<E> {
         BalancesRef<'_, E>,
         BalancesMut<'_, E>,
         basic(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu),
-        progressive(Gloas, Heze, Izar)
+        progressive(Gloas, Heze, Izar, PqDas)
     );
 
     impl_any_list_accessors!(
@@ -1065,7 +1167,7 @@ impl<E: EthSpec> BeaconState<E> {
         AnyListRef<'_, ParticipationFlags, E::ValidatorRegistryLimit>,
         AnyListMut<'_, ParticipationFlags, E::ValidatorRegistryLimit>,
         basic(Altair, Bellatrix, Capella, Deneb, Electra, Fulu),
-        progressive(Gloas, Heze, Izar),
+        progressive(Gloas, Heze, Izar, PqDas),
         absent(Base)
     );
 
@@ -1075,7 +1177,7 @@ impl<E: EthSpec> BeaconState<E> {
         AnyListRef<'_, ParticipationFlags, E::ValidatorRegistryLimit>,
         AnyListMut<'_, ParticipationFlags, E::ValidatorRegistryLimit>,
         basic(Altair, Bellatrix, Capella, Deneb, Electra, Fulu),
-        progressive(Gloas, Heze, Izar),
+        progressive(Gloas, Heze, Izar, PqDas),
         absent(Base)
     );
 
@@ -1085,7 +1187,7 @@ impl<E: EthSpec> BeaconState<E> {
         AnyListRef<'_, u64, E::ValidatorRegistryLimit>,
         AnyListMut<'_, u64, E::ValidatorRegistryLimit>,
         basic(Altair, Bellatrix, Capella, Deneb, Electra, Fulu),
-        progressive(Gloas, Heze, Izar),
+        progressive(Gloas, Heze, Izar, PqDas),
         absent(Base)
     );
 
@@ -1095,7 +1197,7 @@ impl<E: EthSpec> BeaconState<E> {
         AnyListRef<'_, PendingDeposit, E::PendingDepositsLimit>,
         AnyListMut<'_, PendingDeposit, E::PendingDepositsLimit>,
         basic(Electra, Fulu),
-        progressive(Gloas, Heze, Izar),
+        progressive(Gloas, Heze, Izar, PqDas),
         absent(Base, Altair, Bellatrix, Capella, Deneb)
     );
 
@@ -1105,7 +1207,7 @@ impl<E: EthSpec> BeaconState<E> {
         AnyListRef<'_, PendingPartialWithdrawal, E::PendingPartialWithdrawalsLimit>,
         AnyListMut<'_, PendingPartialWithdrawal, E::PendingPartialWithdrawalsLimit>,
         basic(Electra, Fulu),
-        progressive(Gloas, Heze, Izar),
+        progressive(Gloas, Heze, Izar, PqDas),
         absent(Base, Altair, Bellatrix, Capella, Deneb)
     );
 
@@ -1115,7 +1217,7 @@ impl<E: EthSpec> BeaconState<E> {
         AnyListRef<'_, PendingConsolidation, E::PendingConsolidationsLimit>,
         AnyListMut<'_, PendingConsolidation, E::PendingConsolidationsLimit>,
         basic(Electra, Fulu),
-        progressive(Gloas, Heze, Izar),
+        progressive(Gloas, Heze, Izar, PqDas),
         absent(Base, Altair, Bellatrix, Capella, Deneb)
     );
 
@@ -1214,6 +1316,7 @@ impl<E: EthSpec> BeaconState<E> {
             BeaconState::Gloas { .. } => ForkName::Gloas,
             BeaconState::Heze { .. } => ForkName::Heze,
             BeaconState::Izar { .. } => ForkName::Izar,
+            BeaconState::PqDas { .. } => ForkName::PqDas,
         }
     }
 
@@ -1825,6 +1928,7 @@ impl<E: EthSpec> BeaconState<E> {
             BeaconState::Gloas(_) => Err(BeaconStateError::IncorrectStateVariant),
             BeaconState::Heze(_) => Err(BeaconStateError::IncorrectStateVariant),
             BeaconState::Izar(_) => Err(BeaconStateError::IncorrectStateVariant),
+            BeaconState::PqDas(_) => Err(BeaconStateError::IncorrectStateVariant),
         }
     }
 
@@ -1854,6 +1958,7 @@ impl<E: EthSpec> BeaconState<E> {
             BeaconState::Gloas(_) => Err(BeaconStateError::IncorrectStateVariant),
             BeaconState::Heze(_) => Err(BeaconStateError::IncorrectStateVariant),
             BeaconState::Izar(_) => Err(BeaconStateError::IncorrectStateVariant),
+            BeaconState::PqDas(_) => Err(BeaconStateError::IncorrectStateVariant),
         }
     }
 
@@ -2419,6 +2524,7 @@ impl<E: EthSpec> BeaconState<E> {
             Self::Gloas(state) => validators_and_balances!(state, Progressive),
             Self::Heze(state) => validators_and_balances!(state, Progressive),
             Self::Izar(state) => validators_and_balances!(state, ProgressiveIzar, Progressive),
+            Self::PqDas(state) => validators_and_balances!(state, ProgressivePqDas, Progressive),
         }
     }
 
@@ -2469,6 +2575,9 @@ impl<E: EthSpec> BeaconState<E> {
             BeaconState::Izar(state) => {
                 mutable_validator_fields!(state, ProgressiveIzar, Progressive)
             }
+            BeaconState::PqDas(state) => {
+                mutable_validator_fields!(state, ProgressivePqDas, Progressive)
+            }
         }
     }
 
@@ -2501,6 +2610,10 @@ impl<E: EthSpec> BeaconState<E> {
                 state.validators =
                     ProgressiveList::try_from_iter(iter.into_iter().map(ValidatorIzar::from))?
             }
+            Self::PqDas(state) => {
+                state.validators =
+                    ProgressiveList::try_from_iter(iter.into_iter().map(ValidatorPqDas::from))?
+            }
         }
         Ok(())
     }
@@ -2531,6 +2644,7 @@ impl<E: EthSpec> BeaconState<E> {
             Self::Gloas(state) => state.balances = ProgressiveList::try_from_iter(iter)?,
             Self::Heze(state) => state.balances = ProgressiveList::try_from_iter(iter)?,
             Self::Izar(state) => state.balances = ProgressiveList::try_from_iter(iter)?,
+            Self::PqDas(state) => state.balances = ProgressiveList::try_from_iter(iter)?,
         }
         Ok(())
     }
@@ -2562,6 +2676,9 @@ impl<E: EthSpec> BeaconState<E> {
                 &mut state.inactivity_scores,
             ))),
             Self::Izar(state) => Ok(AnyList::Progressive(std::mem::take(
+                &mut state.inactivity_scores,
+            ))),
+            Self::PqDas(state) => Ok(AnyList::Progressive(std::mem::take(
                 &mut state.inactivity_scores,
             ))),
         }
@@ -2612,6 +2729,13 @@ impl<E: EthSpec> BeaconState<E> {
                     std::iter::repeat_n(ParticipationFlags::default(), num_validators),
                 )?;
             }
+            Self::PqDas(state) => {
+                state.previous_epoch_participation =
+                    std::mem::take(&mut state.current_epoch_participation);
+                state.current_epoch_participation = ProgressiveList::try_from_iter(
+                    std::iter::repeat_n(ParticipationFlags::default(), num_validators),
+                )?;
+            }
         }
         Ok(())
     }
@@ -2632,6 +2756,7 @@ impl<E: EthSpec> BeaconState<E> {
             Self::Gloas(state) => state.pending_deposits = ProgressiveList::try_from_iter(iter)?,
             Self::Heze(state) => state.pending_deposits = ProgressiveList::try_from_iter(iter)?,
             Self::Izar(state) => state.pending_deposits = ProgressiveList::try_from_iter(iter)?,
+            Self::PqDas(state) => state.pending_deposits = ProgressiveList::try_from_iter(iter)?,
         }
         Ok(())
     }
@@ -2652,6 +2777,7 @@ impl<E: EthSpec> BeaconState<E> {
             Self::Gloas(state) => state.inactivity_scores = ProgressiveList::try_from_iter(iter)?,
             Self::Heze(state) => state.inactivity_scores = ProgressiveList::try_from_iter(iter)?,
             Self::Izar(state) => state.inactivity_scores = ProgressiveList::try_from_iter(iter)?,
+            Self::PqDas(state) => state.inactivity_scores = ProgressiveList::try_from_iter(iter)?,
         }
         Ok(())
     }
@@ -2968,7 +3094,8 @@ impl<E: EthSpec> BeaconState<E> {
             | BeaconState::Fulu(_)
             | BeaconState::Gloas(_)
             | BeaconState::Heze(_)
-            | BeaconState::Izar(_) => std::cmp::min(
+            | BeaconState::Izar(_)
+            | BeaconState::PqDas(_) => std::cmp::min(
                 spec.max_per_epoch_activation_churn_limit,
                 self.get_validator_churn_limit(spec)?,
             ),
@@ -3468,6 +3595,11 @@ impl<E: EthSpec> BeaconState<E> {
                     any_pending_mutations |= self_field.has_pending_updates();
                 });
             }
+            Self::PqDas(self_inner) => {
+                map_beacon_state_pq_das_tree_list_fields_immutable!(self_inner, |_, self_field| {
+                    any_pending_mutations |= self_field.has_pending_updates();
+                });
+            }
         };
         any_pending_mutations
     }
@@ -3768,7 +3900,8 @@ impl<E: EthSpec> BeaconState<E> {
             | BeaconState::Fulu(_)
             | BeaconState::Gloas(_)
             | BeaconState::Heze(_)
-            | BeaconState::Izar(_) => {
+            | BeaconState::Izar(_)
+            | BeaconState::PqDas(_) => {
                 // Consume the balance and update state variables
                 *self.exit_balance_to_consume_mut()? =
                     exit_balance_to_consume.safe_sub(exit_balance)?;
@@ -3819,7 +3952,8 @@ impl<E: EthSpec> BeaconState<E> {
             | BeaconState::Fulu(_)
             | BeaconState::Gloas(_)
             | BeaconState::Heze(_)
-            | BeaconState::Izar(_) => {
+            | BeaconState::Izar(_)
+            | BeaconState::PqDas(_) => {
                 // Consume the balance and update state variables.
                 *self.consolidation_balance_to_consume_mut()? =
                     consolidation_balance_to_consume.safe_sub(consolidation_balance)?;
@@ -3911,8 +4045,16 @@ impl<E: EthSpec> BeaconState<E> {
                     |_, self_field, base_field| { self_field.rebase_on(base_field) }
                 );
             }
+            (Self::PqDas(self_inner), Self::PqDas(base_inner)) => {
+                bimap_beacon_state_pq_das_tree_list_fields!(
+                    self_inner,
+                    base_inner,
+                    |_, self_field, base_field| { self_field.rebase_on(base_field) }
+                );
+            }
             (Self::Heze(_), _) => (),
             (Self::Izar(_), _) => (),
+            (Self::PqDas(_), _) => (),
         }
 
         // Use sync committees from `base` if they are equal.
@@ -4013,7 +4155,9 @@ impl<E: EthSpec> BeaconState<E> {
 
     /// The number of members of the payload timeliness committees of this state.
     pub fn ptc_size(&self) -> usize {
-        if self.fork_name_unchecked().izar_enabled() {
+        if self.fork_name_unchecked().pq_das_enabled() {
+            E::ptc_size_pq_das()
+        } else if self.fork_name_unchecked().izar_enabled() {
             E::ptc_size_izar()
         } else {
             E::ptc_size()
@@ -4024,6 +4168,10 @@ impl<E: EthSpec> BeaconState<E> {
     fn ptc_window_entry(&self, index: usize) -> Result<Vec<usize>, BeaconStateError> {
         let members = match self {
             BeaconState::Izar(state) => state
+                .ptc_window
+                .get(index)
+                .map(|ptc| ptc.iter().map(|&v| v as usize).collect()),
+            BeaconState::PqDas(state) => state
                 .ptc_window
                 .get(index)
                 .map(|ptc| ptc.iter().map(|&v| v as usize).collect()),
@@ -4273,6 +4421,13 @@ pub const BEACON_STATE_ACTIVE_FIELDS_IZAR: [bool; 50] = [
     true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
     false, false, true, true,
 ];
+/// The `active_fields` of the PQ-DAS `BeaconState`: `active_fields(width=57, gaps=(22, 23))`.
+pub const BEACON_STATE_ACTIVE_FIELDS_PQ_DAS: [bool; 57] = [
+    true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, false, false, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true, true, true,
+];
 
 impl<E: EthSpec> BeaconState<E> {
     /// The number of fields of the `BeaconState` rounded up to the nearest power of two.
@@ -4291,6 +4446,7 @@ impl<E: EthSpec> BeaconState<E> {
             ForkName::Gloas => BeaconStateGloas::<E>::NUM_FIELDS.next_power_of_two(),
             ForkName::Heze => BeaconStateHeze::<E>::NUM_FIELDS.next_power_of_two(),
             ForkName::Izar => BeaconStateIzar::<E>::NUM_FIELDS.next_power_of_two(),
+            ForkName::PqDas => BeaconStatePqDas::<E>::NUM_FIELDS.next_power_of_two(),
         }
     }
 
@@ -4349,6 +4505,9 @@ impl<E: EthSpec> BeaconState<E> {
             }
             Self::Izar(inner) => {
                 map_beacon_state_izar_tree_list_fields!(inner, |_, x| { x.apply_updates() })
+            }
+            Self::PqDas(inner) => {
+                map_beacon_state_pq_das_tree_list_fields!(inner, |_, x| { x.apply_updates() })
             }
         }
         Ok(())
@@ -4414,9 +4573,14 @@ impl<E: EthSpec> BeaconState<E> {
         field_index: usize,
         leaves: &[Hash256],
     ) -> Result<Vec<Hash256>, BeaconStateError> {
-        // The Izar state has inactive fields, so `field_index` can exceed the number of leaves.
+        // The Izar and PQ-DAS states have inactive fields, so `field_index` can exceed the number of leaves.
         let fork_name = self.fork_name_unchecked();
-        let in_bounds = if fork_name.izar_enabled() {
+        let in_bounds = if fork_name.pq_das_enabled() {
+            BEACON_STATE_ACTIVE_FIELDS_PQ_DAS
+                .get(field_index)
+                .copied()
+                .unwrap_or(false)
+        } else if fork_name.izar_enabled() {
             BEACON_STATE_ACTIVE_FIELDS_IZAR
                 .get(field_index)
                 .copied()
@@ -4430,7 +4594,9 @@ impl<E: EthSpec> BeaconState<E> {
 
         // [Modified in Gloas:EIP7688] the state is a progressive container.
         if fork_name.gloas_enabled() {
-            let active_fields: &[bool] = if fork_name.izar_enabled() {
+            let active_fields: &[bool] = if fork_name.pq_das_enabled() {
+                &BEACON_STATE_ACTIVE_FIELDS_PQ_DAS
+            } else if fork_name.izar_enabled() {
                 &BEACON_STATE_ACTIVE_FIELDS_IZAR
             } else {
                 &BEACON_STATE_ACTIVE_FIELDS
@@ -4501,6 +4667,11 @@ impl<E: EthSpec> BeaconState<E> {
                     leaves.push(field.tree_hash_root());
                 });
             }
+            BeaconState::PqDas(state) => {
+                map_beacon_state_pq_das_fields!(state, |_, field| {
+                    leaves.push(field.tree_hash_root());
+                });
+            }
         };
 
         leaves
@@ -4562,6 +4733,7 @@ impl<E: EthSpec> CompareFields for BeaconState<E> {
             (BeaconState::Gloas(x), BeaconState::Gloas(y)) => x.compare_fields(y),
             (BeaconState::Heze(x), BeaconState::Heze(y)) => x.compare_fields(y),
             (BeaconState::Izar(x), BeaconState::Izar(y)) => x.compare_fields(y),
+            (BeaconState::PqDas(x), BeaconState::PqDas(y)) => x.compare_fields(y),
             _ => panic!("compare_fields: mismatched state variants",),
         }
     }

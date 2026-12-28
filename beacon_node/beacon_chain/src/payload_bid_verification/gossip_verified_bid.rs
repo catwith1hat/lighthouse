@@ -251,6 +251,9 @@ pub(crate) fn parent_payload_exits_builder<T: BeaconChainTypes>(
         types::SignedExecutionPayloadEnvelopeSummary::Izar(summary) => {
             &summary.execution_requests.builder_exits[..]
         }
+        types::SignedExecutionPayloadEnvelopeSummary::PqDas(summary) => {
+            &summary.execution_requests.builder_exits[..]
+        }
     };
     Ok(builder_exit_requested(builder, builder_exits))
 }

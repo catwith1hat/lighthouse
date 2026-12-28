@@ -424,7 +424,8 @@ impl<E: EthSpec> TryFrom<SigVerifiedOp<AttesterSlashing<E>, E>>
             }),
             AttesterSlashing::Electra(_)
             | AttesterSlashing::Gloas(_)
-            | AttesterSlashing::Izar(_) => Err("non-base attester slashing".to_string()),
+            | AttesterSlashing::Izar(_)
+            | AttesterSlashing::PqDas(_) => Err("non-base attester slashing".to_string()),
         }
     }
 }

@@ -16,6 +16,7 @@ pub enum LightClientError {
     InconsistentFork,
     HezeNotImplemented,
     IzarNotImplemented,
+    PqDasNotImplemented,
 }
 
 impl From<ssz_types::Error> for LightClientError {

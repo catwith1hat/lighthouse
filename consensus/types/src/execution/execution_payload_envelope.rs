@@ -1,5 +1,6 @@
 use crate::execution::{
-    ExecutionPayloadGloas, ExecutionRequestsGloas, ExecutionRequestsIzar, ExecutionRequestsRef,
+    ExecutionPayloadGloas, ExecutionRequestsGloas, ExecutionRequestsIzar, ExecutionRequestsPqDas,
+    ExecutionRequestsRef,
 };
 use crate::{
     BeaconStateError, EthSpec, ExecutionBlockHash, ForkName, ForkVersionDecode, Hash256,
@@ -25,7 +26,7 @@ use tree_hash_derive::TreeHash;
 /// also reads as a `Gloas` envelope without its Izar-only request lists, so no untagged
 /// deserialization can tell the variants apart.
 #[superstruct(
-    variants(Gloas, Izar),
+    variants(Gloas, Izar, PqDas),
     variant_attributes(
         derive(
             Debug,
@@ -78,6 +79,9 @@ pub struct ExecutionPayloadEnvelope<E: EthSpec> {
     // [Modified in Izar]
     #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
     pub execution_requests: ExecutionRequestsIzar<E>,
+    // [Modified in PQ-DAS]
+    #[superstruct(only(PqDas), partial_getter(rename = "execution_requests_pq_das"))]
+    pub execution_requests: ExecutionRequestsPqDas<E>,
     #[superstruct(getter(copy))]
     #[serde(with = "serde_utils::quoted_u64")]
     pub builder_index: u64,
@@ -92,7 +96,11 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionPayloadEnve
     where
         D: Deserializer<'de>,
     {
-        if context.izar_enabled() {
+        if context.pq_das_enabled() {
+            ExecutionPayloadEnvelopePqDas::<E>::deserialize(deserializer)
+                .map_err(serde::de::Error::custom)
+                .map(Self::PqDas)
+        } else if context.izar_enabled() {
             ExecutionPayloadEnvelopeIzar::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
                 .map(Self::Izar)
@@ -121,6 +129,7 @@ impl<E: EthSpec> ForkVersionDecode for ExecutionPayloadEnvelope<E> {
                 ExecutionPayloadEnvelopeGloas::from_ssz_bytes(bytes).map(Self::Gloas)
             }
             ForkName::Izar => ExecutionPayloadEnvelopeIzar::from_ssz_bytes(bytes).map(Self::Izar),
+            ForkName::PqDas => ExecutionPayloadEnvelopePqDas::from_ssz_bytes(bytes).map(Self::PqDas),
         }
     }
 }
@@ -209,6 +218,43 @@ impl<E: EthSpec> ExecutionPayloadEnvelopeIzar<E> {
     }
 }
 
+impl<E: EthSpec> ExecutionPayloadEnvelopePqDas<E> {
+    /// Returns an empty envelope with all fields zeroed. Used for SSZ size calculations.
+    pub fn empty() -> Self {
+        Self {
+            payload: ExecutionPayloadGloas::default(),
+            execution_requests: ExecutionRequestsPqDas::default(),
+            builder_index: 0,
+            beacon_block_root: Hash256::zero(),
+            parent_beacon_block_root: Hash256::zero(),
+        }
+    }
+
+    /// Returns the minimum SSZ-encoded size (all variable-length fields empty).
+    pub fn min_size() -> usize {
+        Self::empty().as_ssz_bytes().len()
+    }
+
+    /// Returns the maximum SSZ-encoded size.
+    #[allow(clippy::arithmetic_side_effects)]
+    pub fn max_size() -> usize {
+        Self::min_size()
+            + max_variable_size_gloas::<E>()
+            + (E::max_builder_deposit_requests_per_payload()
+                * <crate::BuilderDepositRequest as SszEncode>::ssz_fixed_len())
+            + (E::max_builder_exit_requests_per_payload()
+                * <crate::BuilderExitRequest as SszEncode>::ssz_fixed_len())
+            + (E::max_validator_pq_registration_requests_per_payload()
+                * <crate::pq_das::ValidatorPqRegistrationRequestPqDas as SszEncode>::ssz_fixed_len())
+            + (E::max_builder_pq_registration_requests_per_payload()
+                * <crate::BuilderPqRegistrationRequest as SszEncode>::ssz_fixed_len())
+    }
+
+    pub fn slot(&self) -> Slot {
+        self.payload.slot_number
+    }
+}
+
 impl<E: EthSpec> ExecutionPayloadEnvelope<E> {
     pub fn slot(&self) -> Slot {
         self.to_ref().slot()
@@ -237,6 +283,7 @@ impl<'a, E: EthSpec> ExecutionPayloadEnvelopeRef<'a, E> {
         match self {
             Self::Gloas(envelope) => ExecutionRequestsRef::Gloas(&envelope.execution_requests),
             Self::Izar(envelope) => ExecutionRequestsRef::Izar(&envelope.execution_requests),
+            Self::PqDas(envelope) => ExecutionRequestsRef::PqDas(&envelope.execution_requests),
         }
     }
 
@@ -245,6 +292,7 @@ impl<'a, E: EthSpec> ExecutionPayloadEnvelopeRef<'a, E> {
         match self {
             Self::Gloas(envelope) => envelope.execution_requests.tree_hash_root(),
             Self::Izar(envelope) => envelope.execution_requests.tree_hash_root(),
+            Self::PqDas(envelope) => envelope.execution_requests.tree_hash_root(),
         }
     }
 }
@@ -252,6 +300,7 @@ impl<'a, E: EthSpec> ExecutionPayloadEnvelopeRef<'a, E> {
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelope<E> {}
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeGloas<E> {}
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeIzar<E> {}
+impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopePqDas<E> {}
 impl<'a, E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeRef<'a, E> {}
 
 #[cfg(test)]

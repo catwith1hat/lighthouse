@@ -63,6 +63,10 @@ macro_rules! map_fork_name_with {
                 let (value, extra_data) = $body;
                 ($t::Izar(value), extra_data)
             }
+            $crate::fork::ForkName::PqDas => {
+                let (value, extra_data) = $body;
+                ($t::PqDas(value), extra_data)
+            }
         }
     };
 }

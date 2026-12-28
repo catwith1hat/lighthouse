@@ -1869,7 +1869,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ) -> Result<Option<Attestation<T::EthSpec>>, Error> {
         match attestation {
             AttestationRef::Base(att) => self.get_aggregated_attestation_base(&att.data),
-            AttestationRef::Izar(_) => Ok(None),
+            AttestationRef::Izar(_) | AttestationRef::PqDas(_) => Ok(None),
             AttestationRef::Electra(_) | AttestationRef::Gloas(_) => self
                 .get_aggregated_attestation_electra(
                     attestation.data().slot,
@@ -6415,11 +6415,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         IndexedAttestation::Gloas(slashing.attestation_1),
                         IndexedAttestation::Gloas(slashing.attestation_2),
                     ),
-                    // Izar slashings hold XMSS signatures, which no earlier slashing can.
-                    AttesterSlashing::Izar(_) => {
+                    // Izar and PQ-DAS slashings hold non-BLS signatures, which no earlier slashing can.
+                    AttesterSlashing::Izar(_) | AttesterSlashing::PqDas(_) => {
                         warn!(
                             block_slot = %slot,
-                            "Dropping Izar attester slashing in pre-Gloas block production"
+                            "Dropping Izar/PQ-DAS attester slashing in pre-Gloas block production"
                         );
                         continue;
                     }
@@ -6442,7 +6442,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     // Post-Electra slashings cannot be included in pre-Electra blocks.
                     AttesterSlashing::Electra(_)
                     | AttesterSlashing::Gloas(_)
-                    | AttesterSlashing::Izar(_) => warn!(
+                    | AttesterSlashing::Izar(_)
+                    | AttesterSlashing::PqDas(_) => warn!(
                         block_slot = %slot,
                         "Dropping post-Electra attester slashing in pre-Electra block production"
                     ),
@@ -6456,7 +6457,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 Attestation::Base(attestation) => attestations_base.push(attestation),
                 Attestation::Electra(attestation) => attestations_electra.push(attestation),
                 // Gloas attestations cannot be included in pre-Gloas blocks.
-                Attestation::Gloas(_) | Attestation::Izar(_) => warn!(
+                Attestation::Gloas(_) | Attestation::Izar(_) | Attestation::PqDas(_) => warn!(
                     block_slot = %slot,
                     "Dropping post-Fulu attestation in pre-Gloas block production"
                 ),
@@ -6787,9 +6788,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     "Attempting to produce heze beacon block via non heze code path".to_owned(),
                 ));
             }
-            BeaconState::Izar(_) => {
+            BeaconState::Izar(_) | BeaconState::PqDas(_) => {
                 return Err(BlockProductionError::IzarNotImplemented(
-                    "Attempting to produce izar beacon block via non izar code path".to_owned(),
+                    "Attempting to produce izar/pq_das beacon block via non-fork code path"
+                        .to_owned(),
                 ));
             }
         };

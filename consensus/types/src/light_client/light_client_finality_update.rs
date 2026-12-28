@@ -187,6 +187,7 @@ impl<E: EthSpec> LightClientFinalityUpdate<E> {
             }),
             ForkName::Heze => return Err(LightClientError::HezeNotImplemented),
             ForkName::Izar => return Err(LightClientError::IzarNotImplemented),
+            ForkName::PqDas => return Err(LightClientError::PqDasNotImplemented),
             ForkName::Base => return Err(LightClientError::AltairForkNotActive),
         };
 
@@ -242,7 +243,7 @@ impl<E: EthSpec> LightClientFinalityUpdate<E> {
             }
             ForkName::Fulu => Self::Fulu(LightClientFinalityUpdateFulu::from_ssz_bytes(bytes)?),
             ForkName::Gloas => Self::Gloas(LightClientFinalityUpdateGloas::from_ssz_bytes(bytes)?),
-            ForkName::Base | ForkName::Heze | ForkName::Izar => {
+            ForkName::Base | ForkName::Heze | ForkName::Izar | ForkName::PqDas => {
                 return Err(ssz::DecodeError::BytesInvalid(format!(
                     "LightClientFinalityUpdate decoding for {fork_name} not implemented"
                 )));
@@ -266,6 +267,7 @@ impl<E: EthSpec> LightClientFinalityUpdate<E> {
             ForkName::Gloas => <LightClientFinalityUpdateGloas<E> as Encode>::ssz_fixed_len(),
             ForkName::Heze => 0,
             ForkName::Izar => 0,
+            ForkName::PqDas => 0,
         };
         // `2 *` because there are two headers in the update
         fixed_size + 2 * LightClientHeader::<E>::ssz_max_var_len_for_fork(fork_name)
@@ -327,7 +329,7 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for LightClientFinalityU
                     context
                 )));
             }
-            ForkName::Izar => {
+            ForkName::Izar | ForkName::PqDas => {
                 return Err(serde::de::Error::custom(format!(
                     "LightClientBootstrap failed to deserialize: unsupported fork '{}'",
                     context

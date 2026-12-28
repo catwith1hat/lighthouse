@@ -218,7 +218,9 @@ impl<'a, E: EthSpec> TryFrom<BeaconBlockRef<'a, E>> for NewPayloadRequest<'a, E>
             })),
             BeaconBlockRef::Gloas(_) => Err(Self::Error::IncorrectStateVariant),
             BeaconBlockRef::Heze(_) => Err(Self::Error::IncorrectStateVariant),
-            BeaconBlockRef::Izar(_) => Err(Self::Error::IncorrectStateVariant),
+            BeaconBlockRef::Izar(_) | BeaconBlockRef::PqDas(_) => {
+                Err(Self::Error::IncorrectStateVariant)
+            }
         }
     }
 }
@@ -242,7 +244,9 @@ impl<'a, E: EthSpec> TryFrom<ExecutionPayloadRef<'a, E>> for NewPayloadRequest<'
             //TODO(EIP7732): Probably time to just get rid of this
             ExecutionPayloadRef::Gloas(_) => Err(Self::Error::IncorrectStateVariant),
             ExecutionPayloadRef::Heze(_) => Err(Self::Error::IncorrectStateVariant),
-            ExecutionPayloadRef::Izar(_) => Err(Self::Error::IncorrectStateVariant),
+            ExecutionPayloadRef::Izar(_) | ExecutionPayloadRef::PqDas(_) => {
+                Err(Self::Error::IncorrectStateVariant)
+            }
         }
     }
 }

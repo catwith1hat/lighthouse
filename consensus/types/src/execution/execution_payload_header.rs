@@ -134,7 +134,7 @@ impl<E: EthSpec> ExecutionPayloadHeader<E> {
                 ExecutionPayloadHeaderElectra::from_ssz_bytes(bytes).map(Self::Electra)
             }
             ForkName::Fulu => ExecutionPayloadHeaderFulu::from_ssz_bytes(bytes).map(Self::Fulu),
-            ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
+            ForkName::Gloas | ForkName::Heze | ForkName::Izar | ForkName::PqDas => {
                 Err(ssz::DecodeError::BytesInvalid(format!(
                     "unsupported fork for ExecutionPayloadHeader: {fork_name}",
                 )))
@@ -562,7 +562,8 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionPayloadHead
             | ForkName::Altair
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Izar => {
+            | ForkName::Izar
+            | ForkName::PqDas => {
                 return Err(serde::de::Error::custom(format!(
                     "ExecutionPayloadHeader failed to deserialize: unsupported fork '{}'",
                     context

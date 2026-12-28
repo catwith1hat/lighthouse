@@ -198,6 +198,8 @@ impl<E: EthSpec> ConsensusContext<E> {
                     Ok(vacant.insert(indexed_attestation))
                 }
             },
+            // TODO(pq-das): implement PQ-DAS indexed attestation lookup in Milestone 2.
+            AttestationRef::PqDas(_) => Err(BeaconStateError::IncorrectStateVariant.into()),
         }
         .map(|indexed_attestation| (*indexed_attestation).to_ref())
     }

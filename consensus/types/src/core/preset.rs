@@ -429,6 +429,58 @@ impl IzarPreset {
     }
 }
 
+#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub struct PqDasPreset {
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub ptc_size_pq_das: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub target_audited_attesters_per_epoch: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_committees_per_slot_pq_das: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_audited_slots_per_block: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub ffg_round_timeout_multiplier: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub min_rounds_to_inactivity_penalty: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attestations_pq_das: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attestation_signatures_per_block_pq_das: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attester_slashing_signatures_per_block_pq_das: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attester_slashings_pq_das: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_validator_pq_registration_requests_per_payload: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_builder_pq_registration_requests_per_payload: u64,
+}
+
+impl PqDasPreset {
+    pub fn from_chain_spec<E: EthSpec>(spec: &ChainSpec) -> Self {
+        Self {
+            ptc_size_pq_das: E::ptc_size_pq_das() as u64,
+            target_audited_attesters_per_epoch: spec.target_audited_attesters_per_epoch,
+            max_committees_per_slot_pq_das: E::max_committees_per_slot_pq_das() as u64,
+            max_audited_slots_per_block: spec.max_audited_slots_per_block,
+            ffg_round_timeout_multiplier: spec.ffg_round_timeout_multiplier,
+            min_rounds_to_inactivity_penalty: spec.min_rounds_to_inactivity_penalty,
+            max_attestations_pq_das: E::max_attestations_pq_das() as u64,
+            max_attestation_signatures_per_block_pq_das: spec
+                .max_attestation_signatures_per_block_pq_das,
+            max_attester_slashing_signatures_per_block_pq_das: spec
+                .max_attester_slashing_signatures_per_block_pq_das,
+            max_attester_slashings_pq_das: E::max_attester_slashings_pq_das() as u64,
+            max_validator_pq_registration_requests_per_payload:
+                E::max_validator_pq_registration_requests_per_payload() as u64,
+            max_builder_pq_registration_requests_per_payload:
+                E::max_builder_pq_registration_requests_per_payload() as u64,
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -485,6 +537,9 @@ mod test {
 
         let izar: IzarPreset = preset_from_file(&preset_name, "izar.yaml");
         assert_eq!(izar, IzarPreset::from_chain_spec::<E>(&spec));
+
+        let pq_das: PqDasPreset = preset_from_file(&preset_name, "pq_das.yaml");
+        assert_eq!(pq_das, PqDasPreset::from_chain_spec::<E>(&spec));
     }
 
     #[test]

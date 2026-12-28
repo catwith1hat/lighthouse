@@ -457,6 +457,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         &signed_envelope.signature,
                     ));
                 }
+                // TODO(pq-das): verify PQ-DAS backfilled envelope signatures in Milestone 2/5.
+                SignedExecutionPayloadEnvelope::PqDas(_) => {
+                    return Err(HistoricalBlockError::InvalidEnvelope {
+                        block_root: *envelope_block_root,
+                        reason: "PQ-DAS historical envelope verification not implemented"
+                            .to_string(),
+                    });
+                }
             }
         }
         let block_roots = signed_blocks

@@ -109,7 +109,7 @@ impl<'a, E: EthSpec> Iterator for TransactionsIter<'a, E> {
 pub type WithdrawalsRef<'a, E> = ListRef<'a, Withdrawal, <E as EthSpec>::MaxWithdrawalsPerPayload>;
 
 #[superstruct(
-    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar),
+    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas),
     variant_attributes(
         derive(
             Default,
@@ -141,6 +141,10 @@ pub type WithdrawalsRef<'a, E> = ListRef<'a, Withdrawal, <E as EthSpec>::MaxWith
             active_fields(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
         )),
         Izar(tree_hash(
+            struct_behaviour = "progressive_container",
+            active_fields(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+        )),
+        PqDas(tree_hash(
             struct_behaviour = "progressive_container",
             active_fields(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
         )),
@@ -205,7 +209,7 @@ pub struct ExecutionPayload<E: EthSpec> {
     pub transactions: Transactions<E>,
     #[serde(with = "ssz_types::serde_utils::prog_list_of_hex_prog_var_list")]
     #[superstruct(
-        only(Gloas, Heze, Izar),
+        only(Gloas, Heze, Izar, PqDas),
         partial_getter(rename = "transactions_progressive")
     )]
     pub transactions: ProgressiveTransactions,
@@ -215,21 +219,21 @@ pub struct ExecutionPayload<E: EthSpec> {
     )]
     pub withdrawals: Withdrawals<E>,
     #[superstruct(
-        only(Gloas, Heze, Izar),
+        only(Gloas, Heze, Izar, PqDas),
         partial_getter(rename = "withdrawals_progressive")
     )]
     pub withdrawals: ProgressiveWithdrawals<E>,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar), partial_getter(copy))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas), partial_getter(copy))]
     #[serde(with = "serde_utils::quoted_u64")]
     pub blob_gas_used: u64,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar), partial_getter(copy))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar, PqDas), partial_getter(copy))]
     #[serde(with = "serde_utils::quoted_u64")]
     pub excess_blob_gas: u64,
     /// EIP-7928: Block access list
     #[serde(with = "ssz_types::serde_utils::hex_prog_var_list")]
-    #[superstruct(only(Gloas, Heze, Izar))]
+    #[superstruct(only(Gloas, Heze, Izar, PqDas))]
     pub block_access_list: BlockAccessList,
-    #[superstruct(only(Gloas, Heze, Izar), partial_getter(copy))]
+    #[superstruct(only(Gloas, Heze, Izar, PqDas), partial_getter(copy))]
     pub slot_number: Slot,
 }
 
@@ -261,6 +265,7 @@ impl<'a, E: EthSpec> ExecutionPayloadRef<'a, E> {
             Self::Gloas(payload) => Ok(ListRef::Progressive(&payload.withdrawals)),
             Self::Heze(payload) => Ok(ListRef::Progressive(&payload.withdrawals)),
             Self::Izar(payload) => Ok(ListRef::Progressive(&payload.withdrawals)),
+            Self::PqDas(payload) => Ok(ListRef::Progressive(&payload.withdrawals)),
         }
     }
 }
@@ -294,6 +299,7 @@ impl<E: EthSpec> ForkVersionDecode for ExecutionPayload<E> {
             ForkName::Gloas => ExecutionPayloadGloas::from_ssz_bytes(bytes).map(Self::Gloas),
             ForkName::Heze => ExecutionPayloadHeze::from_ssz_bytes(bytes).map(Self::Heze),
             ForkName::Izar => ExecutionPayloadIzar::from_ssz_bytes(bytes).map(Self::Izar),
+            ForkName::PqDas => ExecutionPayloadPqDas::from_ssz_bytes(bytes).map(Self::PqDas),
         }
     }
 }
@@ -351,6 +357,9 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionPayload<E> 
             ForkName::Izar => {
                 Self::Izar(Deserialize::deserialize(deserializer).map_err(convert_err)?)
             }
+            ForkName::PqDas => {
+                Self::PqDas(Deserialize::deserialize(deserializer).map_err(convert_err)?)
+            }
         })
     }
 }
@@ -366,6 +375,7 @@ impl<E: EthSpec> ExecutionPayload<E> {
             ExecutionPayload::Gloas(_) => ForkName::Gloas,
             ExecutionPayload::Heze(_) => ForkName::Heze,
             ExecutionPayload::Izar(_) => ForkName::Izar,
+            ExecutionPayload::PqDas(_) => ForkName::PqDas,
         }
     }
 }

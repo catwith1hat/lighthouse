@@ -692,9 +692,11 @@ pub fn apply_parent_execution_requests<E: EthSpec>(
         ExecutionRequestsRef::Izar(requests) => {
             izar::apply_parent_execution_payload_izar(state, requests, spec)
         }
-        ExecutionRequestsRef::Electra(_) => Err(BlockProcessingError::BeaconStateError(
-            BeaconStateError::IncorrectStateVariant,
-        )),
+        ExecutionRequestsRef::Electra(_) | ExecutionRequestsRef::PqDas(_) => {
+            Err(BlockProcessingError::BeaconStateError(
+                BeaconStateError::IncorrectStateVariant,
+            ))
+        }
     }
 }
 

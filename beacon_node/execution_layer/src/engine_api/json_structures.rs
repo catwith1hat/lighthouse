@@ -370,6 +370,31 @@ impl<E: EthSpec> TryFrom<ExecutionPayload<E>> for JsonExecutionPayload<E> {
             }
             ExecutionPayload::Heze(payload) => Ok(JsonExecutionPayload::Heze(payload.try_into()?)),
             ExecutionPayload::Izar(payload) => Ok(JsonExecutionPayload::Izar(payload.try_into()?)),
+            ExecutionPayload::PqDas(payload) => {
+                Ok(JsonExecutionPayload::Gloas(JsonExecutionPayloadGloas {
+                    parent_hash: payload.parent_hash,
+                    fee_recipient: payload.fee_recipient,
+                    state_root: payload.state_root,
+                    receipts_root: payload.receipts_root,
+                    logs_bloom: payload.logs_bloom,
+                    prev_randao: payload.prev_randao,
+                    block_number: payload.block_number,
+                    gas_limit: payload.gas_limit,
+                    gas_used: payload.gas_used,
+                    timestamp: payload.timestamp,
+                    extra_data: payload.extra_data,
+                    base_fee_per_gas: payload.base_fee_per_gas,
+                    block_hash: payload.block_hash,
+                    transactions: payload.transactions,
+                    withdrawals: ProgressiveVariableList::try_from_iter(
+                        payload.withdrawals.into_iter().map(Into::into),
+                    )?,
+                    blob_gas_used: payload.blob_gas_used,
+                    excess_blob_gas: payload.excess_blob_gas,
+                    block_access_list: payload.block_access_list,
+                    slot_number: payload.slot_number.into(),
+                }))
+            }
         }
     }
 }
@@ -722,6 +747,27 @@ fn parse_execution_requests<E: EthSpec>(
                 _ => return Err(RequestsError::VariantMismatch),
             },
             ExecutionRequests::Izar(requests) => match current_prefix {
+                RequestType::Deposit => requests.deposits = decode(request_bytes, current_prefix)?,
+                RequestType::Withdrawal => {
+                    requests.withdrawals = decode(request_bytes, current_prefix)?
+                }
+                RequestType::Consolidation => {
+                    requests.consolidations = decode(request_bytes, current_prefix)?
+                }
+                RequestType::BuilderDeposit => {
+                    requests.builder_deposits = decode(request_bytes, current_prefix)?
+                }
+                RequestType::BuilderExit => {
+                    requests.builder_exits = decode(request_bytes, current_prefix)?
+                }
+                RequestType::ValidatorPqRegistration => {
+                    requests.validator_pq_registrations = decode(request_bytes, current_prefix)?
+                }
+                RequestType::BuilderPqRegistration => {
+                    requests.builder_pq_registrations = decode(request_bytes, current_prefix)?
+                }
+            },
+            ExecutionRequests::PqDas(requests) => match current_prefix {
                 RequestType::Deposit => requests.deposits = decode(request_bytes, current_prefix)?,
                 RequestType::Withdrawal => {
                     requests.withdrawals = decode(request_bytes, current_prefix)?

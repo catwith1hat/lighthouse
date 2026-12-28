@@ -118,6 +118,7 @@ impl<E: EthSpec> LightClientHeader<E> {
             ),
             ForkName::Heze => return Err(LightClientError::HezeNotImplemented),
             ForkName::Izar => return Err(LightClientError::IzarNotImplemented),
+            ForkName::PqDas => return Err(LightClientError::PqDasNotImplemented),
         };
         Ok(header)
     }
@@ -142,7 +143,7 @@ impl<E: EthSpec> LightClientHeader<E> {
             ForkName::Gloas => {
                 LightClientHeader::Gloas(LightClientHeaderGloas::from_ssz_bytes(bytes)?)
             }
-            ForkName::Base | ForkName::Heze | ForkName::Izar => {
+            ForkName::Base | ForkName::Heze | ForkName::Izar | ForkName::PqDas => {
                 return Err(ssz::DecodeError::BytesInvalid(format!(
                     "LightClientHeader decoding for {fork_name} not implemented"
                 )));
@@ -527,7 +528,7 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for LightClientHeader<E>
             ))
         };
         Ok(match context {
-            ForkName::Base | ForkName::Heze | ForkName::Izar => {
+            ForkName::Base | ForkName::Heze | ForkName::Izar | ForkName::PqDas => {
                 return Err(serde::de::Error::custom(format!(
                     "LightClientFinalityUpdate failed to deserialize: unsupported fork '{}'",
                     context

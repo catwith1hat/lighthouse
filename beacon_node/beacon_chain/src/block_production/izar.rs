@@ -135,7 +135,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 }
                 // The bid of a parent from before the upgrade commits to another type of
                 // execution requests. Izar is supported from genesis only.
-                Some(SignedExecutionPayloadEnvelopeSummary::Gloas(_)) => {
+                Some(
+                    SignedExecutionPayloadEnvelopeSummary::Gloas(_)
+                    | SignedExecutionPayloadEnvelopeSummary::PqDas(_),
+                ) => {
                     return Err(BlockProductionError::InvalidBlockVariant(
                         "Izar block on a parent payload from before the Izar fork".to_owned(),
                     ));

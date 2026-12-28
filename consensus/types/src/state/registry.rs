@@ -21,9 +21,9 @@ use milhouse::{
 use tree_hash::TreeHash;
 
 use crate::{
-    builder::{Builder, BuilderIzar},
+    builder::{Builder, BuilderIzar, BuilderPqDas},
     core::EthSpec,
-    validator::{Validator, ValidatorIzar},
+    validator::{Validator, ValidatorIzar, ValidatorPqDas},
 };
 
 /// The validator registry before Gloas.
@@ -33,11 +33,15 @@ pub type Validators<E> =
 pub type ValidatorsGloas = ProgressiveList<Validator, BTreeMap<usize, Validator>>;
 /// The validator registry from Izar on.
 pub type ValidatorsIzar = ProgressiveList<ValidatorIzar, BTreeMap<usize, ValidatorIzar>>;
+/// The validator registry in PQ-DAS.
+pub type ValidatorsPqDas = ProgressiveList<ValidatorPqDas, BTreeMap<usize, ValidatorPqDas>>;
 
 /// The builder registry in Gloas and Heze.
 pub type BuildersGloas = ProgressiveList<Builder>;
 /// The builder registry from Izar on.
 pub type BuildersIzar = ProgressiveList<BuilderIzar>;
+/// The builder registry in PQ-DAS.
+pub type BuildersPqDas = ProgressiveList<BuilderPqDas>;
 
 /// Immutable view over the validator registry of any fork.
 ///
@@ -48,6 +52,7 @@ pub enum ValidatorsRef<'a, E: EthSpec> {
     Basic(&'a Validators<E>),
     Progressive(&'a ValidatorsGloas),
     ProgressiveIzar(&'a ValidatorsIzar),
+    ProgressivePqDas(&'a ValidatorsPqDas),
 }
 
 impl<E: EthSpec> Clone for ValidatorsRef<'_, E> {
@@ -64,6 +69,7 @@ impl<'a, E: EthSpec> ValidatorsRef<'a, E> {
             Self::Basic(list) => list.len(),
             Self::Progressive(list) => list.len(),
             Self::ProgressiveIzar(list) => list.len(),
+            Self::ProgressivePqDas(list) => list.len(),
         }
     }
 
@@ -76,6 +82,7 @@ impl<'a, E: EthSpec> ValidatorsRef<'a, E> {
             Self::Basic(list) => list.get(index),
             Self::Progressive(list) => list.get(index),
             Self::ProgressiveIzar(list) => list.get(index).map(Deref::deref),
+            Self::ProgressivePqDas(list) => list.get(index).map(Deref::deref),
         }
     }
 
@@ -84,6 +91,7 @@ impl<'a, E: EthSpec> ValidatorsRef<'a, E> {
             Self::Basic(list) => ValidatorsIter::Basic(list.iter()),
             Self::Progressive(list) => ValidatorsIter::Progressive(list.iter()),
             Self::ProgressiveIzar(list) => ValidatorsIter::ProgressiveIzar(list.iter()),
+            Self::ProgressivePqDas(list) => ValidatorsIter::ProgressivePqDas(list.iter()),
         }
     }
 
@@ -94,6 +102,9 @@ impl<'a, E: EthSpec> ValidatorsRef<'a, E> {
             Self::ProgressiveIzar(list) => {
                 list.iter_from(index).map(ValidatorsIter::ProgressiveIzar)
             }
+            Self::ProgressivePqDas(list) => {
+                list.iter_from(index).map(ValidatorsIter::ProgressivePqDas)
+            }
         }
     }
 
@@ -102,6 +113,7 @@ impl<'a, E: EthSpec> ValidatorsRef<'a, E> {
             Self::Basic(list) => list.has_pending_updates(),
             Self::Progressive(list) => list.has_pending_updates(),
             Self::ProgressiveIzar(list) => list.has_pending_updates(),
+            Self::ProgressivePqDas(list) => list.has_pending_updates(),
         }
     }
 
@@ -115,6 +127,7 @@ impl<'a, E: EthSpec> ValidatorsRef<'a, E> {
             Self::Basic(list) => ValidatorsOwned::Basic(list.clone()),
             Self::Progressive(list) => ValidatorsOwned::Progressive(list.clone()),
             Self::ProgressiveIzar(list) => ValidatorsOwned::ProgressiveIzar(list.clone()),
+            Self::ProgressivePqDas(list) => ValidatorsOwned::ProgressivePqDas(list.clone()),
         }
     }
 
@@ -128,6 +141,7 @@ impl<'a, E: EthSpec> ValidatorsRef<'a, E> {
             Self::Basic(list) => list.tree_hash_root(),
             Self::Progressive(list) => list.tree_hash_root(),
             Self::ProgressiveIzar(list) => list.tree_hash_root(),
+            Self::ProgressivePqDas(list) => list.tree_hash_root(),
         }
     }
 }
@@ -147,6 +161,7 @@ pub enum ValidatorsMut<'a, E: EthSpec> {
     Basic(&'a mut Validators<E>),
     Progressive(&'a mut ValidatorsGloas),
     ProgressiveIzar(&'a mut ValidatorsIzar),
+    ProgressivePqDas(&'a mut ValidatorsPqDas),
 }
 
 impl<'a, E: EthSpec> ValidatorsMut<'a, E> {
@@ -155,6 +170,7 @@ impl<'a, E: EthSpec> ValidatorsMut<'a, E> {
             Self::Basic(list) => ValidatorsRef::Basic(list),
             Self::Progressive(list) => ValidatorsRef::Progressive(list),
             Self::ProgressiveIzar(list) => ValidatorsRef::ProgressiveIzar(list),
+            Self::ProgressivePqDas(list) => ValidatorsRef::ProgressivePqDas(list),
         }
     }
 
@@ -175,6 +191,7 @@ impl<'a, E: EthSpec> ValidatorsMut<'a, E> {
             Self::Basic(list) => list.get_mut(index),
             Self::Progressive(list) => list.get_mut(index),
             Self::ProgressiveIzar(list) => list.get_mut(index).map(|validator| &mut **validator),
+            Self::ProgressivePqDas(list) => list.get_mut(index).map(|validator| &mut **validator),
         }
     }
 
@@ -183,6 +200,7 @@ impl<'a, E: EthSpec> ValidatorsMut<'a, E> {
             Self::Basic(list) => list.get_cow(index).map(ValidatorCow::Validator),
             Self::Progressive(list) => list.get_cow(index).map(ValidatorCow::Validator),
             Self::ProgressiveIzar(list) => list.get_cow(index).map(ValidatorCow::Izar),
+            Self::ProgressivePqDas(list) => list.get_cow(index).map(ValidatorCow::PqDas),
         }
     }
 
@@ -193,6 +211,7 @@ impl<'a, E: EthSpec> ValidatorsMut<'a, E> {
             Self::Basic(list) => list.push(validator),
             Self::Progressive(list) => list.push(validator),
             Self::ProgressiveIzar(list) => list.push(ValidatorIzar::from(validator)),
+            Self::ProgressivePqDas(list) => list.push(ValidatorPqDas::from(validator)),
         }
     }
 
@@ -201,6 +220,7 @@ impl<'a, E: EthSpec> ValidatorsMut<'a, E> {
             Self::Basic(list) => list.apply_updates(),
             Self::Progressive(list) => list.apply_updates(),
             Self::ProgressiveIzar(list) => list.apply_updates(),
+            Self::ProgressivePqDas(list) => list.apply_updates(),
         }
     }
 
@@ -213,6 +233,7 @@ impl<'a, E: EthSpec> ValidatorsMut<'a, E> {
             Self::Basic(list) => list.pop_front(n),
             Self::Progressive(list) => list.pop_front(n),
             Self::ProgressiveIzar(list) => list.pop_front(n),
+            Self::ProgressivePqDas(list) => list.pop_front(n),
         }
     }
 
@@ -221,6 +242,7 @@ impl<'a, E: EthSpec> ValidatorsMut<'a, E> {
             Self::Basic(list) => ValidatorsIterCow::Basic(list.iter_cow()),
             Self::Progressive(list) => ValidatorsIterCow::Progressive(list.iter_cow()),
             Self::ProgressiveIzar(list) => ValidatorsIterCow::ProgressiveIzar(list.iter_cow()),
+            Self::ProgressivePqDas(list) => ValidatorsIterCow::ProgressivePqDas(list.iter_cow()),
         }
     }
 
@@ -230,6 +252,7 @@ impl<'a, E: EthSpec> ValidatorsMut<'a, E> {
             Self::Basic(list) => list.get_mut(index),
             Self::Progressive(list) => list.get_mut(index),
             Self::ProgressiveIzar(list) => list.get_mut(index).map(|validator| &mut **validator),
+            Self::ProgressivePqDas(list) => list.get_mut(index).map(|validator| &mut **validator),
         }
     }
 
@@ -239,6 +262,7 @@ impl<'a, E: EthSpec> ValidatorsMut<'a, E> {
             Self::Basic(list) => list.get_cow(index).map(ValidatorCow::Validator),
             Self::Progressive(list) => list.get_cow(index).map(ValidatorCow::Validator),
             Self::ProgressiveIzar(list) => list.get_cow(index).map(ValidatorCow::Izar),
+            Self::ProgressivePqDas(list) => list.get_cow(index).map(ValidatorCow::PqDas),
         }
     }
 }
@@ -249,6 +273,7 @@ pub enum ValidatorsOwned<E: EthSpec> {
     Basic(Validators<E>),
     Progressive(ValidatorsGloas),
     ProgressiveIzar(ValidatorsIzar),
+    ProgressivePqDas(ValidatorsPqDas),
 }
 
 impl<E: EthSpec> ValidatorsOwned<E> {
@@ -257,6 +282,7 @@ impl<E: EthSpec> ValidatorsOwned<E> {
             Self::Basic(list) => ValidatorsRef::Basic(list),
             Self::Progressive(list) => ValidatorsRef::Progressive(list),
             Self::ProgressiveIzar(list) => ValidatorsRef::ProgressiveIzar(list),
+            Self::ProgressivePqDas(list) => ValidatorsRef::ProgressivePqDas(list),
         }
     }
 
@@ -265,6 +291,7 @@ impl<E: EthSpec> ValidatorsOwned<E> {
             Self::Basic(list) => ValidatorsMut::Basic(list),
             Self::Progressive(list) => ValidatorsMut::Progressive(list),
             Self::ProgressiveIzar(list) => ValidatorsMut::ProgressiveIzar(list),
+            Self::ProgressivePqDas(list) => ValidatorsMut::ProgressivePqDas(list),
         }
     }
 
@@ -315,12 +342,19 @@ impl<E: EthSpec> From<ValidatorsIzar> for ValidatorsOwned<E> {
     }
 }
 
+impl<E: EthSpec> From<ValidatorsPqDas> for ValidatorsOwned<E> {
+    fn from(list: ValidatorsPqDas) -> Self {
+        Self::ProgressivePqDas(list)
+    }
+}
+
 /// Iterator over the validator registry of any fork.
 #[derive(Debug)]
 pub enum ValidatorsIter<'a> {
     Basic(InterfaceIter<'a, Validator, BTreeMap<usize, Validator>>),
     Progressive(ProgressiveListIter<'a, Validator, BTreeMap<usize, Validator>>),
     ProgressiveIzar(ProgressiveListIter<'a, ValidatorIzar, BTreeMap<usize, ValidatorIzar>>),
+    ProgressivePqDas(ProgressiveListIter<'a, ValidatorPqDas, BTreeMap<usize, ValidatorPqDas>>),
 }
 
 impl<'a> Iterator for ValidatorsIter<'a> {
@@ -331,6 +365,7 @@ impl<'a> Iterator for ValidatorsIter<'a> {
             Self::Basic(iter) => iter.next(),
             Self::Progressive(iter) => iter.next(),
             Self::ProgressiveIzar(iter) => iter.next().map(Deref::deref),
+            Self::ProgressivePqDas(iter) => iter.next().map(Deref::deref),
         }
     }
 
@@ -339,6 +374,7 @@ impl<'a> Iterator for ValidatorsIter<'a> {
             Self::Basic(iter) => iter.size_hint(),
             Self::Progressive(iter) => iter.size_hint(),
             Self::ProgressiveIzar(iter) => iter.size_hint(),
+            Self::ProgressivePqDas(iter) => iter.size_hint(),
         }
     }
 }
@@ -351,6 +387,7 @@ pub enum ValidatorsIterCow<'a> {
     Basic(InterfaceIterCow<'a, Validator, BTreeMap<usize, Validator>>),
     Progressive(ProgressiveListIterCow<'a, Validator, BTreeMap<usize, Validator>>),
     ProgressiveIzar(ProgressiveListIterCow<'a, ValidatorIzar, BTreeMap<usize, ValidatorIzar>>),
+    ProgressivePqDas(ProgressiveListIterCow<'a, ValidatorPqDas, BTreeMap<usize, ValidatorPqDas>>),
 }
 
 impl ValidatorsIterCow<'_> {
@@ -365,6 +402,9 @@ impl ValidatorsIterCow<'_> {
             Self::ProgressiveIzar(iter) => iter
                 .next_cow()
                 .map(|(index, cow)| (index, ValidatorCow::Izar(cow))),
+            Self::ProgressivePqDas(iter) => iter
+                .next_cow()
+                .map(|(index, cow)| (index, ValidatorCow::PqDas(cow))),
         }
     }
 }
@@ -376,6 +416,7 @@ impl ValidatorsIterCow<'_> {
 pub enum ValidatorCow<'a> {
     Validator(Cow<'a, Validator>),
     Izar(Cow<'a, ValidatorIzar>),
+    PqDas(Cow<'a, ValidatorPqDas>),
 }
 
 impl Deref for ValidatorCow<'_> {
@@ -385,6 +426,7 @@ impl Deref for ValidatorCow<'_> {
         match self {
             Self::Validator(cow) => cow,
             Self::Izar(cow) => cow,
+            Self::PqDas(cow) => cow,
         }
     }
 }
@@ -394,6 +436,7 @@ impl<'a> ValidatorCow<'a> {
         match self {
             Self::Validator(cow) => cow.into_mut(),
             Self::Izar(cow) => cow.into_mut().map(|validator| &mut **validator),
+            Self::PqDas(cow) => cow.into_mut().map(|validator| &mut **validator),
         }
     }
 
@@ -401,15 +444,17 @@ impl<'a> ValidatorCow<'a> {
         match self {
             Self::Validator(cow) => cow.make_mut(),
             Self::Izar(cow) => cow.make_mut().map(|validator| &mut **validator),
+            Self::PqDas(cow) => cow.make_mut().map(|validator| &mut **validator),
         }
     }
 }
 
-/// Immutable view over the builder registry of Gloas, Heze or Izar.
+/// Immutable view over the builder registry of Gloas, Heze, Izar or PQ-DAS.
 #[derive(Debug, Clone, Copy)]
 pub enum BuildersRef<'a> {
     Progressive(&'a BuildersGloas),
     ProgressiveIzar(&'a BuildersIzar),
+    ProgressivePqDas(&'a BuildersPqDas),
 }
 
 impl<'a> BuildersRef<'a> {
@@ -417,6 +462,7 @@ impl<'a> BuildersRef<'a> {
         match self {
             Self::Progressive(list) => list.len(),
             Self::ProgressiveIzar(list) => list.len(),
+            Self::ProgressivePqDas(list) => list.len(),
         }
     }
 
@@ -428,6 +474,7 @@ impl<'a> BuildersRef<'a> {
         match self {
             Self::Progressive(list) => list.get(index),
             Self::ProgressiveIzar(list) => list.get(index).map(Deref::deref),
+            Self::ProgressivePqDas(list) => list.get(index).map(Deref::deref),
         }
     }
 
@@ -435,6 +482,7 @@ impl<'a> BuildersRef<'a> {
         match self {
             Self::Progressive(list) => BuildersIter::Progressive(list.iter()),
             Self::ProgressiveIzar(list) => BuildersIter::ProgressiveIzar(list.iter()),
+            Self::ProgressivePqDas(list) => BuildersIter::ProgressivePqDas(list.iter()),
         }
     }
 
@@ -448,6 +496,7 @@ impl<'a> BuildersRef<'a> {
         match self {
             Self::Progressive(list) => list.tree_hash_root(),
             Self::ProgressiveIzar(list) => list.tree_hash_root(),
+            Self::ProgressivePqDas(list) => list.tree_hash_root(),
         }
     }
 }
@@ -461,11 +510,12 @@ impl<'a> IntoIterator for BuildersRef<'a> {
     }
 }
 
-/// Mutable view over the builder registry of Gloas, Heze or Izar.
+/// Mutable view over the builder registry of Gloas, Heze, Izar or PQ-DAS.
 #[derive(Debug)]
 pub enum BuildersMut<'a> {
     Progressive(&'a mut BuildersGloas),
     ProgressiveIzar(&'a mut BuildersIzar),
+    ProgressivePqDas(&'a mut BuildersPqDas),
 }
 
 impl<'a> BuildersMut<'a> {
@@ -473,6 +523,7 @@ impl<'a> BuildersMut<'a> {
         match self {
             Self::Progressive(list) => BuildersRef::Progressive(list),
             Self::ProgressiveIzar(list) => BuildersRef::ProgressiveIzar(list),
+            Self::ProgressivePqDas(list) => BuildersRef::ProgressivePqDas(list),
         }
     }
 
@@ -492,6 +543,7 @@ impl<'a> BuildersMut<'a> {
         match self {
             Self::Progressive(list) => list.get_mut(index),
             Self::ProgressiveIzar(list) => list.get_mut(index).map(|builder| &mut **builder),
+            Self::ProgressivePqDas(list) => list.get_mut(index).map(|builder| &mut **builder),
         }
     }
 
@@ -500,6 +552,7 @@ impl<'a> BuildersMut<'a> {
         match self {
             Self::Progressive(list) => list.get_mut(index),
             Self::ProgressiveIzar(list) => list.get_mut(index).map(|builder| &mut **builder),
+            Self::ProgressivePqDas(list) => list.get_mut(index).map(|builder| &mut **builder),
         }
     }
 
@@ -509,15 +562,17 @@ impl<'a> BuildersMut<'a> {
         match self {
             Self::Progressive(list) => list.push(builder),
             Self::ProgressiveIzar(list) => list.push(BuilderIzar::from(builder)),
+            Self::ProgressivePqDas(list) => list.push(BuilderPqDas::from(builder)),
         }
     }
 }
 
-/// Iterator over the builder registry of Gloas, Heze or Izar.
+/// Iterator over the builder registry of Gloas, Heze, Izar or PQ-DAS.
 #[derive(Debug)]
 pub enum BuildersIter<'a> {
     Progressive(<&'a BuildersGloas as IntoIterator>::IntoIter),
     ProgressiveIzar(<&'a BuildersIzar as IntoIterator>::IntoIter),
+    ProgressivePqDas(<&'a BuildersPqDas as IntoIterator>::IntoIter),
 }
 
 impl<'a> Iterator for BuildersIter<'a> {
@@ -527,6 +582,7 @@ impl<'a> Iterator for BuildersIter<'a> {
         match self {
             Self::Progressive(iter) => iter.next(),
             Self::ProgressiveIzar(iter) => iter.next().map(Deref::deref),
+            Self::ProgressivePqDas(iter) => iter.next().map(Deref::deref),
         }
     }
 
@@ -534,6 +590,7 @@ impl<'a> Iterator for BuildersIter<'a> {
         match self {
             Self::Progressive(iter) => iter.size_hint(),
             Self::ProgressiveIzar(iter) => iter.size_hint(),
+            Self::ProgressivePqDas(iter) => iter.size_hint(),
         }
     }
 }

@@ -109,6 +109,7 @@ impl<E: EthSpec> SplitAttestation<E> {
                 })
             }
             Attestation::Izar(_) => return Err(OpPoolError::UnsupportedIzarAttestation),
+            Attestation::PqDas(_) => return Err(OpPoolError::UnsupportedPqDasAttestation),
         };
 
         Ok(Self {

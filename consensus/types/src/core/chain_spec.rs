@@ -314,6 +314,23 @@ pub struct ChainSpec {
     pub subnets_per_node_izar: u8,
 
     /*
+     * PQ-DAS hard fork params (branches directly off Gloas)
+     */
+    pub pq_das_fork_version: [u8; 4],
+    /// The PQ-DAS fork epoch is optional, with `None` representing "PQ-DAS never happens".
+    pub pq_das_fork_epoch: Option<Epoch>,
+    pub pq_activation_delay_epochs: u64,
+    pub pq_das_subnet_count: u8,
+    pub subnets_per_node_pq_das: u8,
+    pub lean_node_decoy_subnets: u8,
+    pub target_audited_attesters_per_epoch: u64,
+    pub max_audited_slots_per_block: u64,
+    pub ffg_round_timeout_multiplier: u64,
+    pub min_rounds_to_inactivity_penalty: u64,
+    pub max_attestation_signatures_per_block_pq_das: u64,
+    pub max_attester_slashing_signatures_per_block_pq_das: u64,
+
+    /*
      * Networking
      */
     pub boot_nodes: Vec<String>,
@@ -427,15 +444,22 @@ impl ChainSpec {
     /// If no future forks are scheduled, this function returns `None`.
     pub fn next_fork_epoch<E: EthSpec>(&self, slot: Slot) -> Option<(ForkName, Epoch)> {
         let current_fork_name = self.fork_name_at_slot::<E>(slot);
+        if current_fork_name == ForkName::Gloas
+            && let Some(fork_epoch) = self.pq_das_fork_epoch
+        {
+            return Some((ForkName::PqDas, fork_epoch));
+        }
         let next_fork_name = current_fork_name.next_fork()?;
         let fork_epoch = self.fork_epoch(next_fork_name)?;
         Some((next_fork_name, fork_epoch))
     }
 
-    /// The number of attestation subnets at `fork_name`: `ATTESTATION_SUBNET_COUNT`, and from
-    /// Izar on `ATTESTATION_SUBNET_COUNT_IZAR`.
+    /// The number of attestation subnets at `fork_name`: `ATTESTATION_SUBNET_COUNT`,
+    /// `ATTESTATION_SUBNET_COUNT_IZAR` for Izar, and `PQ_DAS_SUBNET_COUNT` for PQ-DAS.
     pub fn attestation_subnet_count_at_fork(&self, fork_name: ForkName) -> u64 {
-        if fork_name.izar_enabled() {
+        if fork_name.pq_das_enabled() {
+            u64::from(self.pq_das_subnet_count)
+        } else if fork_name.izar_enabled() {
             self.attestation_subnet_count_izar
         } else {
             self.attestation_subnet_count
@@ -443,9 +467,12 @@ impl ChainSpec {
     }
 
     /// The number of attestation subnets that a node subscribes to at `fork_name`:
-    /// `SUBNETS_PER_NODE`, and from Izar on `SUBNETS_PER_NODE_IZAR`.
+    /// `SUBNETS_PER_NODE`, `SUBNETS_PER_NODE_IZAR` for Izar, and `SUBNETS_PER_NODE_PQ_DAS` for
+    /// PQ-DAS.
     pub fn subnets_per_node_at_fork(&self, fork_name: ForkName) -> u8 {
-        if fork_name.izar_enabled() {
+        if fork_name.pq_das_enabled() {
+            self.subnets_per_node_pq_das
+        } else if fork_name.izar_enabled() {
             self.subnets_per_node_izar
         } else {
             self.subnets_per_node
@@ -453,10 +480,14 @@ impl ChainSpec {
     }
 
     /// The number of bits of a node ID that map it to the attestation subnets it subscribes to
-    /// at `fork_name` (the spec's `compute_attestation_subnet_prefix_bits`, which counts
-    /// `ATTESTATION_SUBNET_COUNT_IZAR` subnets from Izar on).
+    /// at `fork_name` (the spec's `compute_attestation_subnet_prefix_bits`).
     pub fn attestation_subnet_prefix_bits_at_fork(&self, fork_name: ForkName) -> u8 {
-        if fork_name.izar_enabled() {
+        if fork_name.pq_das_enabled() {
+            compute_attestation_subnet_prefix_bits(
+                u64::from(self.pq_das_subnet_count),
+                self.attestation_subnet_extra_bits,
+            )
+        } else if fork_name.izar_enabled() {
             compute_attestation_subnet_prefix_bits(
                 self.attestation_subnet_count_izar,
                 self.attestation_subnet_extra_bits,
@@ -474,6 +505,7 @@ impl ChainSpec {
     /// Returns the name of the fork which is active at `epoch`.
     pub fn fork_name_at_epoch(&self, epoch: Epoch) -> ForkName {
         let forks = [
+            (self.pq_das_fork_epoch, ForkName::PqDas),
             (self.izar_fork_epoch, ForkName::Izar),
             (self.heze_fork_epoch, ForkName::Heze),
             (self.gloas_fork_epoch, ForkName::Gloas),
@@ -510,6 +542,7 @@ impl ChainSpec {
             ForkName::Gloas => self.gloas_fork_version,
             ForkName::Heze => self.heze_fork_version,
             ForkName::Izar => self.izar_fork_version,
+            ForkName::PqDas => self.pq_das_fork_version,
         }
     }
 
@@ -531,6 +564,7 @@ impl ChainSpec {
             ForkName::Gloas => self.gloas_fork_epoch,
             ForkName::Heze => self.heze_fork_epoch,
             ForkName::Izar => self.izar_fork_epoch,
+            ForkName::PqDas => self.pq_das_fork_epoch,
         }
     }
 
@@ -587,6 +621,12 @@ impl ChainSpec {
     pub fn is_izar_scheduled(&self) -> bool {
         self.izar_fork_epoch
             .is_some_and(|izar_fork_epoch| izar_fork_epoch != self.far_future_epoch)
+    }
+
+    /// Returns true if `PQ_DAS_FORK_EPOCH` is set and is not set to `FAR_FUTURE_EPOCH`.
+    pub fn is_pq_das_scheduled(&self) -> bool {
+        self.pq_das_fork_epoch
+            .is_some_and(|pq_das_fork_epoch| pq_das_fork_epoch != self.far_future_epoch)
     }
 
     /// Returns a full `Fork` struct for a given epoch.
@@ -1573,6 +1613,22 @@ impl ChainSpec {
             subnets_per_node_izar: 1,
 
             /*
+             * PQ-DAS hard fork params
+             */
+            pq_das_fork_version: [0xda, 0x50, 0x00, 0x00],
+            pq_das_fork_epoch: None,
+            pq_activation_delay_epochs: 2,
+            pq_das_subnet_count: 128,
+            subnets_per_node_pq_das: 4,
+            lean_node_decoy_subnets: 2,
+            target_audited_attesters_per_epoch: 8192,
+            max_audited_slots_per_block: 1,
+            ffg_round_timeout_multiplier: 3,
+            min_rounds_to_inactivity_penalty: 4,
+            max_attestation_signatures_per_block_pq_das: 1024,
+            max_attester_slashing_signatures_per_block_pq_das: 128,
+
+            /*
              * Network specific
              */
             boot_nodes: vec![],
@@ -1734,6 +1790,12 @@ impl ChainSpec {
             max_attestation_signatures_per_block: 128,
             max_attester_slashing_signatures_per_block: 64,
             max_orbit_attestation_signatures_per_block: 16,
+            // PQ-DAS
+            pq_das_fork_version: [0xda, 0x50, 0x00, 0x01],
+            pq_das_fork_epoch: None,
+            target_audited_attesters_per_epoch: 32,
+            max_attestation_signatures_per_block_pq_das: 128,
+            max_attester_slashing_signatures_per_block_pq_das: 64,
 
             /*
              * Derived time values (set by `compute_derived_values()`)
@@ -2049,6 +2111,22 @@ impl ChainSpec {
             orbit_size: 1024,
             attestation_subnet_count_izar: 1,
             subnets_per_node_izar: 1,
+
+            /*
+             * PQ-DAS hard fork params
+             */
+            pq_das_fork_version: [0xda, 0x50, 0x00, 0x64],
+            pq_das_fork_epoch: None,
+            pq_activation_delay_epochs: 2,
+            pq_das_subnet_count: 128,
+            subnets_per_node_pq_das: 4,
+            lean_node_decoy_subnets: 2,
+            target_audited_attesters_per_epoch: 8192,
+            max_audited_slots_per_block: 1,
+            ffg_round_timeout_multiplier: 3,
+            min_rounds_to_inactivity_penalty: 4,
+            max_attestation_signatures_per_block_pq_das: 1024,
+            max_attester_slashing_signatures_per_block_pq_das: 128,
 
             /*
              * Network specific
@@ -2404,6 +2482,26 @@ pub struct Config {
     #[serde(with = "serde_utils::quoted_u8")]
     subnets_per_node_izar: u8,
 
+    #[serde(default = "default_pq_das_fork_version")]
+    #[serde(with = "serde_utils::bytes_4_hex")]
+    pq_das_fork_version: [u8; 4],
+    #[serde(default)]
+    #[serde(serialize_with = "serialize_fork_epoch")]
+    #[serde(deserialize_with = "deserialize_fork_epoch")]
+    pub pq_das_fork_epoch: Option<MaybeQuoted<Epoch>>,
+    #[serde(default = "default_pq_activation_delay_epochs")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    pq_activation_delay_epochs: u64,
+    #[serde(default = "default_pq_das_subnet_count")]
+    #[serde(with = "serde_utils::quoted_u8")]
+    pq_das_subnet_count: u8,
+    #[serde(default = "default_subnets_per_node_pq_das")]
+    #[serde(with = "serde_utils::quoted_u8")]
+    subnets_per_node_pq_das: u8,
+    #[serde(default = "default_lean_node_decoy_subnets")]
+    #[serde(with = "serde_utils::quoted_u8")]
+    lean_node_decoy_subnets: u8,
+
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     seconds_per_slot: Option<MaybeQuoted<u64>>,
@@ -2675,6 +2773,26 @@ const fn default_attestation_subnet_count_izar() -> u64 {
 
 const fn default_subnets_per_node_izar() -> u8 {
     1
+}
+
+fn default_pq_das_fork_version() -> [u8; 4] {
+    [0xda, 0x50, 0x00, 0x00]
+}
+
+const fn default_pq_activation_delay_epochs() -> u64 {
+    2
+}
+
+const fn default_pq_das_subnet_count() -> u8 {
+    128
+}
+
+const fn default_subnets_per_node_pq_das() -> u8 {
+    4
+}
+
+const fn default_lean_node_decoy_subnets() -> u8 {
+    2
 }
 
 /// Placeholder value: 2^256-2^10 (115792089237316195423570985008687907853269984665640564039457584007913129638912).
@@ -3118,6 +3236,15 @@ impl Config {
             attestation_subnet_count_izar: spec.attestation_subnet_count_izar,
             subnets_per_node_izar: spec.subnets_per_node_izar,
 
+            pq_das_fork_version: spec.pq_das_fork_version,
+            pq_das_fork_epoch: spec
+                .pq_das_fork_epoch
+                .map(|epoch| MaybeQuoted { value: epoch }),
+            pq_activation_delay_epochs: spec.pq_activation_delay_epochs,
+            pq_das_subnet_count: spec.pq_das_subnet_count,
+            subnets_per_node_pq_das: spec.subnets_per_node_pq_das,
+            lean_node_decoy_subnets: spec.lean_node_decoy_subnets,
+
             seconds_per_slot: Some(MaybeQuoted {
                 value: spec.seconds_per_slot,
             }),
@@ -3254,6 +3381,12 @@ impl Config {
             orbit_size,
             attestation_subnet_count_izar,
             subnets_per_node_izar,
+            pq_das_fork_version,
+            pq_das_fork_epoch,
+            pq_activation_delay_epochs,
+            pq_das_subnet_count,
+            subnets_per_node_pq_das,
+            lean_node_decoy_subnets,
             seconds_per_slot,
             slot_duration_ms,
             seconds_per_eth1_block,
@@ -3399,6 +3532,20 @@ impl Config {
             orbit_size,
             attestation_subnet_count_izar,
             subnets_per_node_izar,
+            pq_das_fork_version,
+            pq_das_fork_epoch: pq_das_fork_epoch.map(|q| q.value),
+            pq_activation_delay_epochs,
+            pq_das_subnet_count,
+            subnets_per_node_pq_das,
+            lean_node_decoy_subnets,
+            target_audited_attesters_per_epoch: chain_spec.target_audited_attesters_per_epoch,
+            max_audited_slots_per_block: chain_spec.max_audited_slots_per_block,
+            ffg_round_timeout_multiplier: chain_spec.ffg_round_timeout_multiplier,
+            min_rounds_to_inactivity_penalty: chain_spec.min_rounds_to_inactivity_penalty,
+            max_attestation_signatures_per_block_pq_das: chain_spec
+                .max_attestation_signatures_per_block_pq_das,
+            max_attester_slashing_signatures_per_block_pq_das: chain_spec
+                .max_attester_slashing_signatures_per_block_pq_das,
             seconds_per_slot: seconds_per_slot
                 .map(|q| q.value)
                 .or_else(|| slot_duration_ms.and_then(|q| q.value.checked_div(1000)))?,

@@ -1582,7 +1582,7 @@ pub fn verify_committee_index<E: EthSpec>(
     attestation: AttestationRef<E>,
     fork_name: ForkName,
 ) -> Result<(), Error> {
-    if let Ok(committee_bits) = attestation.committee_bits() {
+    if let Ok(committee_bits) = attestation.committee_bits_electra() {
         // Check to ensure that the attestation is for a single committee.
         let num_committee_bits = get_committee_indices::<E>(committee_bits);
         if num_committee_bits.len() != 1 {
@@ -1705,6 +1705,10 @@ pub fn obtain_indexed_attestation_and_committees_per_slot<T: BeaconChainTypes>(
                         }
                     })
             }
+            // TODO(pq-das): implement PQ-DAS indexed attestation resolution in Milestone 2/4.
+            AttestationRef::PqDas(_) => Err(Error::Invalid(
+                BlockOperationError::BeaconStateError(types::BeaconStateError::IncorrectStateVariant),
+            )),
         }
     })
 }

@@ -154,6 +154,15 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
                 }
                 false
             }
+            Self::PqDas(att) => {
+                if let Ok(aggregation_bits) =
+                    progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
+                {
+                    return aggregation_bits.len() == other.len()
+                        && aggregation_bits.is_subset(other);
+                }
+                false
+            }
         }
     }
 
@@ -186,6 +195,15 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
                 }
                 false
             }
+            Self::PqDas(att) => {
+                if let Ok(aggregation_bits) =
+                    progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
+                {
+                    return aggregation_bits.len() == other.len()
+                        && other.is_subset(&aggregation_bits);
+                }
+                false
+            }
         }
     }
 
@@ -199,6 +217,8 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
             Self::Gloas(att) => progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
                 .map_err(|_| Error::GetItemError),
             Self::Izar(att) => progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
+                .map_err(|_| Error::GetItemError),
+            Self::PqDas(att) => progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
                 .map_err(|_| Error::GetItemError),
         }
     }

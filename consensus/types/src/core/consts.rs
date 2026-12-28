@@ -55,3 +55,32 @@ pub mod pq {
     pub const VRF_TREE_DEPTH: usize = 32;
     pub const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
 }
+
+/// Post-quantum distributed attestation sampling (PQ-DAS) constants.
+pub mod pq_das {
+    pub const BLS_SIGNATURE_SIZE: usize = 96;
+    pub const XMSS_SIGNATURE_SIZE: usize = xmss::XMSS_SIGNATURE_BYTES_LEN;
+    pub const VRF_TREE_DEPTH: usize = 32;
+    pub const VRF_PROOF_SIZE: usize = 1320;
+    pub const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
+    pub const XMSS_DEPOSIT_PREFIX: [u8; 8] = [0; 8];
+    pub const DOMAIN_PQ_DAS_AUDIT: [u8; 4] = [0x14, 0x00, 0x00, 0x00];
+
+    pub const TIMELY_SOURCE_WEIGHT: u64 = 15;
+    pub const TIMELY_HEAD_WEIGHT: u64 = 15;
+    pub const PARTICIPATION_FLAG_WEIGHTS: [u64; super::altair::NUM_FLAG_INDICES] = [
+        TIMELY_SOURCE_WEIGHT,
+        super::altair::TIMELY_TARGET_WEIGHT,
+        TIMELY_HEAD_WEIGHT,
+    ];
+    pub const PQ_BONUS_SCALE: u64 = 10_000;
+
+    pub const SAMPLED_ABANDONMENT_AGAINST_THRESHOLD_BPS: u64 = 7_000;
+    pub const SAMPLED_ABANDONMENT_MIN_OBSERVATION_BPS: u64 = 8_000;
+    pub const SAMPLED_ABANDONMENT_SCALE: u64 = 10_000;
+    pub const SUPERNODE_SAMPLING_MARGIN_BPS: u64 = 300;
+
+    pub const XMSS_KEY_LEAVES: u64 = 1 << 32;
+    pub const VRF_SECRET_DOMAIN: &[u8] = b"VRF_SECRET";
+    pub const VRF_SECRET_BATCH_SIZE: usize = 1024;
+}

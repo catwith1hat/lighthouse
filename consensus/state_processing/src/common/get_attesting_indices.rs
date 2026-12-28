@@ -285,5 +285,7 @@ pub fn get_attesting_indices_from_state<E: EthSpec>(
         AttestationRef::Izar(att) => {
             attesting_indices_izar::get_attesting_indices_from_state::<E>(state, att)
         }
+        // TODO(pq-das): implement PQ-DAS attesting index lookup in Milestone 2.
+        AttestationRef::PqDas(_) => Err(BeaconStateError::IncorrectStateVariant),
     }
 }
