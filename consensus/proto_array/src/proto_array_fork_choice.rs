@@ -3,7 +3,7 @@ use crate::{
     error::Error,
     proto_array::{
         InvalidationOperation, Iter, NodeDelta, ParentPayloadStatus, ProtoArray, ProtoNode,
-        calculate_committee_fraction,
+        calculate_committee_fraction_for_slot,
     },
     ssz_container::SszContainer,
 };
@@ -96,7 +96,8 @@ impl From<VoteTracker> for VoteTrackerV28 {
     }
 }
 
-/// Spec's `LatestMessage` type. Only used in tests.
+/// Spec's `LatestMessage` type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LatestMessage {
     pub slot: Slot,
     pub root: Hash256,
@@ -328,6 +329,10 @@ pub struct Block {
     pub proposer_index: Option<u64>,
     /// Whether the block's execution payload envelope has been received. Always `false` pre-Gloas.
     pub payload_received: bool,
+    /// [New in PQ-DAS] Active FFG round number in this block's post-state (`0` pre-PQ-DAS).
+    pub current_ffg_round: u64,
+    /// [New in PQ-DAS] Finalized FFG round number in this block's post-state (`0` pre-PQ-DAS).
+    pub finalized_round: u64,
 }
 
 impl Block {
@@ -627,6 +632,8 @@ impl ProtoArrayForkChoice {
             execution_payload_block_hash,
             proposer_index: Some(proposer_index),
             payload_received: false,
+            current_ffg_round: 0,
+            finalized_round: 0,
         };
 
         proto_array
@@ -646,6 +653,22 @@ impl ProtoArrayForkChoice {
             votes: ElasticList::default(),
             balances: JustifiedBalances::default(),
         })
+    }
+
+    /// Set the `pq_das` FFG round metadata on an existing V29 node (e.g. an anchor block).
+    pub fn set_block_ffg_rounds(
+        &mut self,
+        block_root: Hash256,
+        current_ffg_round: u64,
+        finalized_round: u64,
+    ) {
+        if let Some(&idx) = self.proto_array.indices.get(&block_root)
+            && let Some(node) = self.proto_array.nodes.get_mut(idx)
+            && let Ok(v29) = node.as_v29_mut()
+        {
+            v29.current_ffg_round = current_ffg_round;
+            v29.finalized_round = finalized_round;
+        }
     }
 
     /// Record the execution layer's verdict for a Gloas payload envelope, and mark the envelope
@@ -895,17 +918,30 @@ impl ProtoArrayForkChoice {
         let re_org_block_slot = head_slot.saturating_add(1_u64);
 
         // Check finalization distance.
-        let proposal_epoch = re_org_block_slot.epoch(E::slots_per_epoch());
-        let finalized_epoch = head_node
-            .unrealized_finalized_checkpoint()
-            .ok_or(DoNotReOrg::MissingHeadFinalizedCheckpoint)?
-            .epoch;
-        let epochs_since_finalization = proposal_epoch.saturating_sub(finalized_epoch).as_u64();
-        if epochs_since_finalization > spec.reorg_max_epochs_since_finalization {
-            return Err(DoNotReOrg::ChainNotFinalizing {
-                epochs_since_finalization,
+        if spec.fork_name_at_slot::<E>(head_slot).pq_das_enabled() {
+            let rounds_since_finalization = head_node
+                .current_ffg_round()
+                .unwrap_or(0)
+                .saturating_sub(head_node.finalized_round().unwrap_or(0));
+            if rounds_since_finalization > spec.reorg_max_epochs_since_finalization {
+                return Err(DoNotReOrg::ChainNotFinalizing {
+                    epochs_since_finalization: rounds_since_finalization,
+                }
+                .into());
             }
-            .into());
+        } else {
+            let proposal_epoch = re_org_block_slot.epoch(E::slots_per_epoch());
+            let finalized_epoch = head_node
+                .unrealized_finalized_checkpoint()
+                .ok_or(DoNotReOrg::MissingHeadFinalizedCheckpoint)?
+                .epoch;
+            let epochs_since_finalization = proposal_epoch.saturating_sub(finalized_epoch).as_u64();
+            if epochs_since_finalization > spec.reorg_max_epochs_since_finalization {
+                return Err(DoNotReOrg::ChainNotFinalizing {
+                    epochs_since_finalization,
+                }
+                .into());
+            }
         }
 
         // Check parent distance from head.
@@ -926,13 +962,19 @@ impl ProtoArrayForkChoice {
         }
 
         // Compute re-org weight thresholds for head and parent.
-        let re_org_head_weight_threshold =
-            calculate_committee_fraction::<E>(justified_balances, spec.reorg_head_weight_threshold)
-                .ok_or(Error::ReOrgThresholdOverflow)?;
+        let re_org_head_weight_threshold = calculate_committee_fraction_for_slot::<E>(
+            justified_balances,
+            spec.reorg_head_weight_threshold,
+            re_org_block_slot,
+            spec,
+        )
+        .ok_or(Error::ReOrgThresholdOverflow)?;
 
-        let re_org_parent_weight_threshold = calculate_committee_fraction::<E>(
+        let re_org_parent_weight_threshold = calculate_committee_fraction_for_slot::<E>(
             justified_balances,
             spec.reorg_parent_weight_threshold,
+            re_org_block_slot,
+            spec,
         )
         .ok_or(Error::ReOrgThresholdOverflow)?;
 
@@ -1115,6 +1157,8 @@ impl ProtoArrayForkChoice {
             execution_payload_block_hash: block.execution_payload_block_hash().ok(),
             proposer_index: block.proposer_index().ok(),
             payload_received: block.payload_received().unwrap_or(false),
+            current_ffg_round: block.current_ffg_round().unwrap_or(0),
+            finalized_round: block.finalized_round().unwrap_or(0),
         }
     }
 
@@ -1616,6 +1660,8 @@ mod test_compute_deltas {
                     execution_payload_block_hash: None,
                     proposer_index: Some(0),
                     payload_received: false,
+                    current_ffg_round: 0,
+                    finalized_round: 0,
                 },
                 genesis_slot + 1,
                 &spec,
@@ -1645,6 +1691,8 @@ mod test_compute_deltas {
                     execution_payload_block_hash: None,
                     proposer_index: Some(0),
                     payload_received: false,
+                    current_ffg_round: 0,
+                    finalized_round: 0,
                 },
                 genesis_slot + 1,
                 &spec,
@@ -1777,6 +1825,8 @@ mod test_compute_deltas {
                         execution_payload_block_hash: None,
                         proposer_index: Some(0),
                         payload_received: false,
+                        current_ffg_round: 0,
+                        finalized_round: 0,
                     },
                     Slot::from(block.slot),
                     &spec,

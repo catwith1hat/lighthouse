@@ -79,6 +79,7 @@ pub mod pq_das {
     pub const SAMPLED_ABANDONMENT_MIN_OBSERVATION_BPS: u64 = 8_000;
     pub const SAMPLED_ABANDONMENT_SCALE: u64 = 10_000;
     pub const SUPERNODE_SAMPLING_MARGIN_BPS: u64 = 300;
+    pub const SUPERNODE_SAMPLING_MARGIN_SCALE: u64 = 10_000;
 
     pub const XMSS_KEY_LEAVES: u64 = 1 << 32;
     pub const VRF_SECRET_DOMAIN: &[u8] = b"VRF_SECRET";

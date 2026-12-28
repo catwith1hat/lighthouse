@@ -685,6 +685,10 @@ mod tests {
                 .aggregation_bits
                 .set(i, false)
                 .expect("should unset aggregation bit"),
+            Attestation::PqDas(att) => att
+                .aggregation_bits
+                .set(i, false)
+                .expect("should unset aggregation bit"),
         }
     }
 
@@ -753,7 +757,7 @@ mod tests {
         );
         // for an electra attestation, the tree_hash_root() of the key should be dependent on which committee bit is set
         let committe_bits = attestation_electra
-            .committee_bits_mut()
+            .committee_bits_electra_mut()
             .expect("should get committee bits");
         committe_bits
             .set(0, false)

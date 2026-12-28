@@ -307,6 +307,8 @@ impl TestContext {
             execution_payload_block_hash: Some(execution_payload_block_hash),
             proposer_index: Some(0),
             payload_received: false,
+            current_ffg_round: 0,
+            finalized_round: 0,
         }
     }
 

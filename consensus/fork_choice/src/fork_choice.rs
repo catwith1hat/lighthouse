@@ -449,7 +449,7 @@ where
         // If the current slot is not provided, use the value that was last provided to the store.
         let current_slot = current_slot.unwrap_or_else(|| fc_store.get_current_slot());
 
-        let proto_array = ProtoArrayForkChoice::new::<E>(
+        let mut proto_array = ProtoArrayForkChoice::new::<E>(
             current_slot,
             finalized_block_slot,
             finalized_block_state_root,
@@ -463,6 +463,13 @@ where
             anchor_block.message().proposer_index(),
             spec,
         )?;
+        if let BeaconState::PqDas(pq_state) = anchor_state {
+            proto_array.set_block_ffg_rounds(
+                fc_store.finalized_checkpoint().root,
+                pq_state.current_ffg_round,
+                pq_state.finalized_round,
+            );
+        }
 
         let mut fork_choice = Self {
             fc_store,
@@ -901,19 +908,42 @@ where
             }
         }
 
+        let resolve_justified_state_root =
+            |proto_array: &ProtoArrayForkChoice,
+             cp: Checkpoint|
+             -> Result<Hash256, Error<T::Error>> {
+                let cp_slot = cp.epoch.start_slot(E::slots_per_epoch());
+                if cp_slot == state.slot() {
+                    return Ok(block.state_root());
+                }
+                match state.get_state_root_at_epoch_start(cp.epoch) {
+                    Ok(root) => Ok(root),
+                    Err(BeaconStateError::SlotOutOfBounds) => proto_array
+                        .get_block(&cp.root)
+                        .map(|b| b.state_root)
+                        .ok_or(Error::BeaconStateError(BeaconStateError::SlotOutOfBounds)),
+                    Err(e) => Err(Error::BeaconStateError(e)),
+                }
+            };
+
         // Update store with checkpoints if necessary
-        self.update_checkpoints(
-            state.current_justified_checkpoint(),
-            state.finalized_checkpoint(),
-            || {
-                state
-                    .get_state_root_at_epoch_start(state.current_justified_checkpoint().epoch)
-                    .map_err(Into::into)
-            },
-        )?;
+        let state_justified = state.current_justified_checkpoint();
+        let state_justified_root =
+            if state_justified.epoch > self.fc_store.justified_checkpoint().epoch {
+                Some(resolve_justified_state_root(
+                    &self.proto_array,
+                    state_justified,
+                )?)
+            } else {
+                None
+            };
+        self.update_checkpoints(state_justified, state.finalized_checkpoint(), || {
+            Ok(state_justified_root.unwrap_or_else(Hash256::zero))
+        })?;
 
         // Update unrealized justified/finalized checkpoints.
         let block_epoch = block.slot().epoch(E::slots_per_epoch());
+        let is_pq_das = block.fork_name_unchecked().pq_das_enabled();
 
         // If the block has no slashings and the parent checkpoints are already at the same epoch as
         // the block being imported, it's impossible for the unrealized checkpoints to differ from
@@ -925,24 +955,32 @@ where
         //
         // Slashings are excluded from this optimization because they can reduce unslashed
         // participation in the child state and therefore lower the child's unrealized checkpoints.
-        //
-        // This is an optimization. It should reduce the amount of times we run
-        // `process_justification_and_finalization` by approximately 1/3rd when the chain is
-        // performing optimally.
+        // PQ-DAS multi-epoch FFG rounds can advance within an epoch without advancing the epoch
+        // boundary, so skip the single-epoch shortcut for PQ-DAS.
         let has_slashings =
             block.body().proposer_slashings_len() > 0 || block.body().attester_slashings_len() > 0;
-        let parent_checkpoints = parent_block
-            .unrealized_justified_checkpoint
-            .zip(parent_block.unrealized_finalized_checkpoint)
-            .filter(|(parent_justified, parent_finalized)| {
-                !has_slashings
-                    && parent_justified.epoch == block_epoch
-                    && parent_finalized.epoch.saturating_add(1u64) == block_epoch
-            });
+        let parent_checkpoints = if is_pq_das {
+            None
+        } else {
+            parent_block
+                .unrealized_justified_checkpoint
+                .zip(parent_block.unrealized_finalized_checkpoint)
+                .filter(|(parent_justified, parent_finalized)| {
+                    !has_slashings
+                        && parent_justified.epoch == block_epoch
+                        && parent_finalized.epoch.saturating_add(1u64) == block_epoch
+                })
+        };
 
         let (unrealized_justified_checkpoint, unrealized_finalized_checkpoint) =
             if let Some((parent_justified, parent_finalized)) = parent_checkpoints {
                 (parent_justified, parent_finalized)
+            } else if is_pq_das {
+                per_epoch_processing::pq_das::preview_justification_and_finalization(
+                    state,
+                    Some(block_root),
+                    spec,
+                )?
             } else {
                 let justification_and_finalization_state =
                     if block.fork_name_unchecked().altair_enabled() {
@@ -975,17 +1013,24 @@ where
             };
 
         // Update best known unrealized justified & finalized checkpoints
+        let unrealized_justified_state_root = if unrealized_justified_checkpoint.epoch
+            > self.fc_store.unrealized_justified_checkpoint().epoch
+            || (block.slot().epoch(E::slots_per_epoch()) < current_slot.epoch(E::slots_per_epoch())
+                && unrealized_justified_checkpoint.epoch > self.fc_store.justified_checkpoint().epoch)
+        {
+            Some(resolve_justified_state_root(
+                &self.proto_array,
+                unrealized_justified_checkpoint,
+            )?)
+        } else {
+            None
+        };
         if unrealized_justified_checkpoint.epoch
             > self.fc_store.unrealized_justified_checkpoint().epoch
         {
-            // Justification has recently updated therefore the justified state root should be in
-            // range of the head state's `state_roots` vector.
-            let unrealized_justified_state_root =
-                state.get_state_root_at_epoch_start(unrealized_justified_checkpoint.epoch)?;
-
             self.fc_store.set_unrealized_justified_checkpoint(
                 unrealized_justified_checkpoint,
-                unrealized_justified_state_root,
+                unrealized_justified_state_root.unwrap_or_else(Hash256::zero),
             );
         }
         if unrealized_finalized_checkpoint.epoch
@@ -1000,13 +1045,7 @@ where
             self.pull_up_store_checkpoints(
                 unrealized_justified_checkpoint,
                 unrealized_finalized_checkpoint,
-                || {
-                    // In the case where we actually update justification, it must be that the
-                    // unrealized justification is recent and in range of the `state_roots` vector.
-                    state
-                        .get_state_root_at_epoch_start(unrealized_justified_checkpoint.epoch)
-                        .map_err(Into::into)
-                },
+                || Ok(unrealized_justified_state_root.unwrap_or_else(Hash256::zero)),
             )?;
         }
 
@@ -1062,6 +1101,11 @@ where
                 (None, None)
             };
 
+        let (current_ffg_round, finalized_round) = match state {
+            BeaconState::PqDas(pq_state) => (pq_state.current_ffg_round, pq_state.finalized_round),
+            _ => (0, 0),
+        };
+
         // This does not apply a vote to the block, it just makes fork choice aware of the block so
         // it can still be identified as the head even if it doesn't have any votes.
         self.proto_array.process_block::<E>(
@@ -1093,6 +1137,8 @@ where
                 proposer_index: Some(block.proposer_index()),
                 // Set on payload-envelope import, not block import.
                 payload_received: false,
+                current_ffg_round,
+                finalized_round,
             },
             current_slot,
             spec,
@@ -1176,17 +1222,33 @@ where
             return Err(InvalidAttestation::EmptyAggregationBitfield);
         }
 
-        let target = indexed_attestation.data().target;
+        let data = indexed_attestation.data();
+        let target = data.target;
+        let att_epoch = data.slot.epoch(E::slots_per_epoch());
+        let is_pq_das = spec.fork_name_at_slot::<E>(data.slot).pq_das_enabled();
 
-        if matches!(is_from_block, AttestationFromBlock::False) {
-            self.validate_target_epoch_against_current_time(target.epoch)?;
-        }
+        if is_pq_das {
+            let pq_das_fork_epoch = spec.pq_das_fork_epoch.unwrap_or(Epoch::new(0));
+            if target.epoch < pq_das_fork_epoch || target.epoch > att_epoch {
+                return Err(InvalidAttestation::BadTargetEpoch {
+                    target: target.epoch,
+                    slot: data.slot,
+                });
+            }
+            if matches!(is_from_block, AttestationFromBlock::False) {
+                self.validate_target_epoch_against_current_time(att_epoch)?;
+            }
+        } else {
+            if matches!(is_from_block, AttestationFromBlock::False) {
+                self.validate_target_epoch_against_current_time(target.epoch)?;
+            }
 
-        if target.epoch != indexed_attestation.data().slot.epoch(E::slots_per_epoch()) {
-            return Err(InvalidAttestation::BadTargetEpoch {
-                target: target.epoch,
-                slot: indexed_attestation.data().slot,
-            });
+            if target.epoch != att_epoch {
+                return Err(InvalidAttestation::BadTargetEpoch {
+                    target: target.epoch,
+                    slot: data.slot,
+                });
+            }
         }
 
         // Attestation target must be for a known block.
@@ -1207,19 +1269,30 @@ where
         // attestation and do not delay consideration for later.
         let block = self
             .proto_array
-            .get_block(&indexed_attestation.data().beacon_block_root)
+            .get_block(&data.beacon_block_root)
             .ok_or(InvalidAttestation::UnknownHeadBlock {
-                beacon_block_root: indexed_attestation.data().beacon_block_root,
+                beacon_block_root: data.beacon_block_root,
             })?;
 
         // If an attestation points to a block that is from an earlier slot than the attestation,
         // then all slots between the block and attestation must be skipped. Therefore if the block
         // is from a prior epoch to the attestation, then the target root must be equal to the root
-        // of the block that is being attested to.
-        let expected_target = if target.epoch > block.slot.epoch(E::slots_per_epoch()) {
-            indexed_attestation.data().beacon_block_root
-        } else {
+        // of the block that is being attested to. In PQ-DAS multi-epoch FFG rounds, `target.epoch`
+        // may be earlier than `block_epoch`, in which case resolve the checkpoint block via
+        // ancestor traversal.
+        let block_epoch = block.slot.epoch(E::slots_per_epoch());
+        let expected_target = if target.epoch > block_epoch {
+            data.beacon_block_root
+        } else if target.epoch == block_epoch {
             block.target_root
+        } else {
+            let target_slot = target.epoch.start_slot(E::slots_per_epoch());
+            self.proto_array
+                .core_proto_array()
+                .iter_block_roots(&data.beacon_block_root)
+                .find(|(_, slot)| *slot <= target_slot)
+                .map(|(root, _)| root)
+                .ok_or(InvalidAttestation::UnknownTargetRoot(target.root))?
         };
 
         if expected_target != target.root {

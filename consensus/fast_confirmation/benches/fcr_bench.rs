@@ -212,6 +212,8 @@ fn build_chain_inner(
             execution_payload_block_hash: None,
             proposer_index: Some(0),
             payload_received: false,
+            current_ffg_round: 0,
+            finalized_round: 0,
         };
 
         fc.process_block::<E>(block, slot, &spec, Duration::from_secs(0))

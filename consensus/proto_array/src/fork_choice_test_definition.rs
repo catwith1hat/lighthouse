@@ -350,6 +350,8 @@ impl ForkChoiceTestDefinition {
                         execution_payload_block_hash,
                         proposer_index: Some(0),
                         payload_received: false,
+                        current_ffg_round: 0,
+                        finalized_round: 0,
                     };
                     fork_choice
                         .process_block::<Spec>(block, slot, &spec, Duration::ZERO)

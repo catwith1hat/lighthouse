@@ -1,6 +1,7 @@
 mod fork_choice;
 mod fork_choice_store;
 mod metrics;
+pub mod pq_das;
 
 pub use crate::fork_choice::{
     AttestationFromBlock, Error, ForkChoice, ForkChoiceView, ForkchoiceUpdateParameters,

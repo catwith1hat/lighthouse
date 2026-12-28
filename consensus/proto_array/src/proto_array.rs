@@ -185,6 +185,12 @@ pub struct ProtoNode {
     /// more attestations can only increase head weight, never decrease it.
     #[superstruct(only(V29), partial_getter(copy))]
     pub equivocating_attestation_score: u64,
+    /// [New in PQ-DAS] Active FFG round number in this block's post-state (`0` pre-PQ-DAS).
+    #[superstruct(only(V29), partial_getter(copy))]
+    pub current_ffg_round: u64,
+    /// [New in PQ-DAS] Finalized FFG round number in this block's post-state (`0` pre-PQ-DAS).
+    #[superstruct(only(V29), partial_getter(copy))]
+    pub finalized_round: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
@@ -297,9 +303,13 @@ impl ProtoNode {
     }
 
     /// The number of members of the payload timeliness committee of the node's slot, which is
-    /// the number of votes the node can receive: `PTC_SIZE_IZAR` from Izar on.
+    /// the number of votes the node can receive: `PTC_SIZE_PQ_DAS` in PQ-DAS, `PTC_SIZE_IZAR` in
+    /// Izar, and `PTC_SIZE` earlier.
     pub fn ptc_size<E: EthSpec>(&self, spec: &ChainSpec) -> usize {
-        if spec.fork_name_at_slot::<E>(self.slot()).izar_enabled() {
+        let fork = spec.fork_name_at_slot::<E>(self.slot());
+        if fork.pq_das_enabled() {
+            E::ptc_size_pq_das()
+        } else if fork.izar_enabled() {
             E::ptc_size_izar()
         } else {
             E::ptc_size()
@@ -834,6 +844,8 @@ impl ProtoArray {
                 block_timeliness_ptc_threshold: is_anchor
                     || (is_current_slot && time_into_slot < spec.get_payload_attestation_due()),
                 equivocating_attestation_score: 0,
+                current_ffg_round: block.current_ffg_round,
+                finalized_round: block.finalized_round,
             })
         };
 
@@ -906,12 +918,17 @@ impl ProtoArray {
     fn is_head_weak<E: EthSpec>(
         &self,
         head_node: &ProtoNode,
+        current_slot: Slot,
         justified_balances: &JustifiedBalances,
         spec: &ChainSpec,
     ) -> bool {
-        let reorg_threshold =
-            calculate_committee_fraction::<E>(justified_balances, spec.reorg_head_weight_threshold)
-                .unwrap_or(0);
+        let reorg_threshold = calculate_committee_fraction_for_slot::<E>(
+            justified_balances,
+            spec.reorg_head_weight_threshold,
+            current_slot,
+            spec,
+        )
+        .unwrap_or(0);
 
         let head_weight = head_node
             .attestation_score(PayloadStatus::Pending)
@@ -958,7 +975,7 @@ impl ProtoArray {
         }
 
         // Apply proposer boost if `parent` is not weak
-        if !self.is_head_weak::<E>(parent, justified_balances, spec) {
+        if !self.is_head_weak::<E>(parent, slot, justified_balances, spec) {
             return Ok(true);
         }
 
@@ -1888,7 +1905,7 @@ impl ProtoArray {
                 payload_present: false,
             };
             let proposer_score = if self.is_supporting_vote(fc_node, &message)? {
-                get_proposer_score::<E>(justified_balances, spec)?
+                get_proposer_score::<E>(justified_balances, current_slot, spec)?
             } else {
                 0
             };
@@ -2155,13 +2172,12 @@ impl ProtoArray {
             .ok_or(Error::InvalidNodeIndex(parent_index))?
             .root();
 
-        // [New in Izar] Blocks no longer carry PTC votes, so a member that votes "no" to the next
-        // proposer and "yes" to the others could make attesters overrule a proposer that built on
-        // the empty payload. The PTC view overrules the proposer boost block only if, on top of a
-        // majority, the votes in favor exceed those against by a margin.
-        let requires_vote_margin = spec
-            .fork_name_at_slot::<E>(proto_node.slot())
-            .izar_enabled();
+        // [New in Izar, preserved in PQ-DAS] Blocks no longer carry PTC votes, so a member that
+        // votes "no" to the next proposer and "yes" to the others could make attesters overrule a
+        // proposer that built on the empty payload. The PTC view overrules the proposer boost block
+        // only if, on top of a majority, the votes in favor exceed those against by a margin.
+        let fork = spec.fork_name_at_slot::<E>(proto_node.slot());
+        let requires_vote_margin = fork.izar_enabled() || fork.pq_das_enabled();
         let payload_is_timely = proto_node.payload_timeliness::<E>(true, spec)?
             && (!requires_vote_margin
                 || proto_node.has_payload_timeliness_vote_margin::<E>(spec)?);
@@ -2514,13 +2530,49 @@ pub fn calculate_committee_fraction<E: EthSpec>(
         .checked_div(100)
 }
 
+/// Calculate `committee_percent` of one committee's unslashed active balance at `slot`.
+///
+/// In `pq_das`, lean-node fork choice only observes the secret-audited committee (`1 / S` of
+/// slot stake), so the divisor is `SLOTS_PER_EPOCH * S` where
+/// `S = E::get_committee_count_per_slot_pq_das(active_count, spec)`.
+pub fn calculate_committee_fraction_for_slot<E: EthSpec>(
+    justified_balances: &JustifiedBalances,
+    committee_percent: u64,
+    slot: Slot,
+    spec: &ChainSpec,
+) -> Option<u64> {
+    if spec.fork_name_at_slot::<E>(slot).pq_das_enabled() {
+        let active_count = justified_balances
+            .num_active_validators
+            .checked_add(justified_balances.slashed_balances.len() as u64)?
+            as usize;
+        let committees_per_slot =
+            E::get_committee_count_per_slot_pq_das(active_count, spec).ok()? as u64;
+        let divisor = E::slots_per_epoch().checked_mul(committees_per_slot)?;
+        let audited_committee_weight = justified_balances
+            .total_effective_balance
+            .checked_div(divisor)?;
+        let fraction =
+            (u128::from(audited_committee_weight) * u128::from(committee_percent)) / 100;
+        u64::try_from(fraction).ok()
+    } else {
+        calculate_committee_fraction::<E>(justified_balances, committee_percent)
+    }
+}
+
 /// Spec: `get_proposer_score`.
 fn get_proposer_score<E: EthSpec>(
     justified_balances: &JustifiedBalances,
+    current_slot: Slot,
     spec: &ChainSpec,
 ) -> Result<u64, Error> {
-    calculate_committee_fraction::<E>(justified_balances, spec.proposer_score_boost)
-        .ok_or(Error::ProposerBoostOverflow(0))
+    calculate_committee_fraction_for_slot::<E>(
+        justified_balances,
+        spec.proposer_score_boost,
+        current_slot,
+        spec,
+    )
+    .ok_or(Error::ProposerBoostOverflow(0))
 }
 
 /// Apply a signed delta to an unsigned weight, returning an error on overflow.
@@ -2604,4 +2656,284 @@ fn izar_payload_margin_is_strict_and_counts_only_participants() {
         node.has_payload_data_availability_vote_margin::<E>(&spec)
             .unwrap()
     );
+}
+
+#[cfg(test)]
+mod pq_das_tests {
+    use super::*;
+    use crate::{DoNotReOrg, ProposerHeadError, ProtoArrayForkChoice};
+    use types::{ForkName, MinimalEthSpec};
+
+    type E = MinimalEthSpec;
+
+    fn pq_das_spec(fork_epoch: u64) -> ChainSpec {
+        let mut spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+        spec.pq_das_fork_epoch = Some(Epoch::new(fork_epoch));
+        spec.proposer_score_boost = 40;
+        spec
+    }
+
+    fn exec_hash(n: u64) -> ExecutionBlockHash {
+        ExecutionBlockHash::from_root(Hash256::from_low_u64_be(n))
+    }
+
+    fn make_block(
+        slot: u64,
+        root: u64,
+        parent_root: u64,
+        current_ffg_round: u64,
+        finalized_round: u64,
+        checkpoint: Checkpoint,
+        execution_parent_hash: u64,
+        execution_block_hash: u64,
+    ) -> Block {
+        let id = AttestationShufflingId::from_components(Epoch::new(0), Hash256::ZERO);
+        Block {
+            slot: Slot::new(slot),
+            root: Hash256::from_low_u64_be(root),
+            parent_root: Some(Hash256::from_low_u64_be(parent_root)),
+            state_root: Hash256::ZERO,
+            target_root: Hash256::from_low_u64_be(root),
+            current_epoch_shuffling_id: id.clone(),
+            next_epoch_shuffling_id: id,
+            justified_checkpoint: checkpoint,
+            finalized_checkpoint: checkpoint,
+            execution_status: ExecutionStatus::NotYetRevealed(exec_hash(execution_block_hash)),
+            unrealized_justified_checkpoint: Some(checkpoint),
+            unrealized_finalized_checkpoint: Some(checkpoint),
+            execution_payload_parent_hash: Some(exec_hash(execution_parent_hash)),
+            execution_payload_block_hash: Some(exec_hash(execution_block_hash)),
+            proposer_index: Some(0),
+            payload_received: false,
+            current_ffg_round,
+            finalized_round,
+        }
+    }
+
+    #[test]
+    fn pq_das_ptc_size_and_vote_margin_required_in_should_extend_payload() {
+        let spec = pq_das_spec(0);
+        let id = AttestationShufflingId::from_components(Epoch::new(0), Hash256::ZERO);
+        let cp = Checkpoint {
+            epoch: Epoch::new(0),
+            root: Hash256::from_low_u64_be(1),
+        };
+        let mut choice = ProtoArrayForkChoice::new::<E>(
+            Slot::new(0),
+            Slot::new(0),
+            Hash256::ZERO,
+            cp,
+            cp,
+            id.clone(),
+            id,
+            ExecutionStatus::NotYetRevealed(ExecutionBlockHash::from_root(Hash256::from_low_u64_be(1))),
+            Some(ExecutionBlockHash::zero()),
+            Some(ExecutionBlockHash::from_root(Hash256::from_low_u64_be(1))),
+            0,
+            &spec,
+        )
+        .unwrap();
+
+        // Mark slot 0 payload received and add a slot 1 EMPTY child with proposer boost.
+        choice
+            .on_payload_envelope_received(
+                cp.root,
+                ExecutionStatus::Valid(ExecutionBlockHash::from_root(Hash256::from_low_u64_be(1))),
+            )
+            .unwrap();
+        let boost_root = Hash256::from_low_u64_be(2);
+        choice
+            .process_block::<E>(
+                make_block(1, 2, 1, 1, 0, cp, 0, 2),
+                Slot::new(1),
+                &spec,
+                Duration::ZERO,
+            )
+            .unwrap();
+
+        // Minimal PTC size is 8; margin = floor(8 * 40 / 100) = 3.
+        // 5 yes vs 2 no => majority (5 > 4) holds, but diff (5 - 2 = 3) is NOT > 3.
+        for pos in 0..7 {
+            choice
+                .process_payload_attestation(cp.root, pos, pos < 5, pos < 5)
+                .unwrap();
+        }
+        assert_eq!(choice.core_proto_array().nodes[0].ptc_size::<E>(&spec), 8);
+        assert!(choice.ptc_votes_payload_timely::<E>(&cp.root, &spec));
+        assert!(choice.ptc_votes_data_available::<E>(&cp.root, &spec));
+        assert!(
+            !choice
+                .should_extend_payload::<E>(&cp.root, Slot::new(1), boost_root, &spec)
+                .unwrap()
+        );
+
+        // Adding the 6th yes timeliness vote gives 6 vs 2 (diff = 4 > 3) while DA becomes 5 vs 3
+        // (diff = 2 <= 3) => still false!
+        choice
+            .process_payload_attestation(cp.root, 7, true, false)
+            .unwrap();
+        assert!(
+            !choice
+                .should_extend_payload::<E>(&cp.root, Slot::new(1), boost_root, &spec)
+                .unwrap()
+        );
+
+        // Raising DA to 6 yes vs 2 no => both timeliness and DA clear strict margin!
+        choice
+            .process_payload_attestation(cp.root, 5, true, true)
+            .unwrap();
+        assert!(
+            choice
+                .should_extend_payload::<E>(&cp.root, Slot::new(1), boost_root, &spec)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn pq_das_calculate_committee_fraction_scales_by_one_over_s() {
+        let spec = pq_das_spec(0);
+        let slot = Slot::new(0);
+        let balance = 32_000_000_000u64;
+        let spe = E::slots_per_epoch();
+
+        // Minimal target_audited_attesters_per_epoch = 32 => S = 1 (32), S = 2 (64), S = 4 (128).
+        for (n, expected_s) in [(32usize, 1u64), (64, 2), (128, 4)] {
+            let jb = JustifiedBalances::from_effective_balances(vec![balance; n]).unwrap();
+            let got = calculate_committee_fraction_for_slot::<E>(&jb, 40, slot, &spec).unwrap();
+            let expected = (jb.total_effective_balance / (spe * expected_s)) * 40 / 100;
+            assert_eq!(got, expected, "n={n}, S={expected_s}");
+        }
+
+        // Verify find_head proposer boost uses 1/S-scaled boost at S = 2 (64 validators).
+        let jb = JustifiedBalances::from_effective_balances(vec![balance; 64]).unwrap();
+        let boost = calculate_committee_fraction_for_slot::<E>(&jb, 40, slot, &spec).unwrap();
+        let id = AttestationShufflingId::from_components(Epoch::new(0), Hash256::ZERO);
+        let cp = Checkpoint {
+            epoch: Epoch::new(0),
+            root: Hash256::from_low_u64_be(1),
+        };
+        let mut choice = ProtoArrayForkChoice::new::<E>(
+            Slot::new(0),
+            Slot::new(0),
+            Hash256::ZERO,
+            cp,
+            cp,
+            id.clone(),
+            id,
+            ExecutionStatus::NotYetRevealed(ExecutionBlockHash::from_root(Hash256::from_low_u64_be(1))),
+            Some(ExecutionBlockHash::zero()),
+            Some(ExecutionBlockHash::from_root(Hash256::from_low_u64_be(1))),
+            0,
+            &spec,
+        )
+        .unwrap();
+        let fork_a = Hash256::from_low_u64_be(10); // boosted
+        let fork_b = Hash256::from_low_u64_be(20); // 2 validator votes (64 ETH) > 1/S boost (51.2 ETH)
+        choice
+            .process_block::<E>(
+                make_block(1, 10, 1, 1, 0, cp, 0, 10),
+                Slot::new(1),
+                &spec,
+                Duration::ZERO,
+            )
+            .unwrap();
+        choice
+            .process_block::<E>(
+                make_block(1, 20, 1, 1, 0, cp, 0, 20),
+                Slot::new(1),
+                &spec,
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert!(balance * 2 > boost, "2 validators beat 1/S boost ({boost})");
+        assert!(
+            balance * 2 < boost * 2,
+            "2 validators would lose to unscaled full-slot boost ({})",
+            boost * 2
+        );
+        choice.process_attestation(0, fork_b, Slot::new(1), false).unwrap();
+        choice.process_attestation(1, fork_b, Slot::new(1), false).unwrap();
+        let head = choice
+            .find_head::<E>(cp, cp, &jb, fork_a, &Default::default(), Slot::new(2), &spec)
+            .unwrap();
+        assert_eq!(head.root(), fork_b);
+    }
+
+    #[test]
+    fn pq_das_is_finalization_ok_uses_ffg_rounds_not_epochs() {
+        let spec = pq_das_spec(0);
+        let id = AttestationShufflingId::from_components(Epoch::new(0), Hash256::ZERO);
+        let genesis_cp = Checkpoint {
+            epoch: Epoch::new(0),
+            root: Hash256::from_low_u64_be(1),
+        };
+        let mut choice = ProtoArrayForkChoice::new::<E>(
+            Slot::new(0),
+            Slot::new(0),
+            Hash256::ZERO,
+            genesis_cp,
+            genesis_cp,
+            id.clone(),
+            id,
+            ExecutionStatus::NotYetRevealed(ExecutionBlockHash::from_root(Hash256::from_low_u64_be(1))),
+            Some(ExecutionBlockHash::zero()),
+            Some(ExecutionBlockHash::from_root(Hash256::from_low_u64_be(1))),
+            0,
+            &spec,
+        )
+        .unwrap();
+        let jb = JustifiedBalances::from_effective_balances(vec![32_000_000_000; 64]).unwrap();
+
+        // 10 epochs since finalized checkpoint (epoch 0), but only 2 FFG rounds since finalized
+        // round (round 3 - round 1 = 2 <= reorg_max_epochs_since_finalization = 2) => allowed!
+        let parent_slot = 10 * E::slots_per_epoch();
+        let head_slot = parent_slot + 1;
+        choice
+            .process_block::<E>(
+                make_block(parent_slot, 100, 1, 3, 1, genesis_cp, 0, 100),
+                Slot::new(parent_slot),
+                &spec,
+                Duration::ZERO,
+            )
+            .unwrap();
+        choice
+            .process_block::<E>(
+                make_block(head_slot, 101, 100, 3, 1, genesis_cp, 0, 101),
+                Slot::new(head_slot),
+                &spec,
+                Duration::ZERO,
+            )
+            .unwrap();
+        let ok = choice.get_proposer_head_info::<E>(
+            Slot::new(head_slot + 1),
+            Hash256::from_low_u64_be(101),
+            &jb,
+            &spec,
+        );
+        assert!(ok.is_ok(), "expected reorg allowed within 2 FFG rounds: {ok:?}");
+
+        // 3 FFG rounds since finalized round (4 - 1 = 3 > 2) => rejected!
+        choice
+            .process_block::<E>(
+                make_block(head_slot, 102, 100, 4, 1, genesis_cp, 0, 102),
+                Slot::new(head_slot),
+                &spec,
+                Duration::ZERO,
+            )
+            .unwrap();
+        let err = choice.get_proposer_head_info::<E>(
+            Slot::new(head_slot + 1),
+            Hash256::from_low_u64_be(102),
+            &jb,
+            &spec,
+        );
+        assert!(matches!(
+            err,
+            Err(ProposerHeadError::DoNotReOrg(
+                DoNotReOrg::ChainNotFinalizing {
+                    epochs_since_finalization: 3
+                }
+            ))
+        ));
+    }
 }

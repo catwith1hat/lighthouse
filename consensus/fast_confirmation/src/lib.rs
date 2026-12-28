@@ -40,10 +40,12 @@
 mod balance_source;
 pub mod metrics;
 pub mod optimizations;
+pub mod pq_das;
 mod slot_assignments;
 
 pub use balance_source::{BalanceSourceData, BalanceSourceKey};
 pub use optimizations::CheckpointAndBalance;
+pub use pq_das::{SupernodeFastConfirmationStore, SupernodeFcrError};
 use optimizations::{AttestationScoreCache, HonestFfgSupportCache};
 use slot_assignments::{SlotAssignments, WindowEpoch, attestation_shuffling_id};
 
@@ -1726,6 +1728,8 @@ mod tests {
                     execution_payload_block_hash: None,
                     proposer_index: Some(0),
                     payload_received: false,
+                    current_ffg_round: 0,
+                    finalized_round: 0,
                 },
                 Slot::new(1),
                 spec,

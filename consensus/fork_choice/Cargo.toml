@@ -26,8 +26,10 @@ types = { workspace = true }
 beacon_chain = { workspace = true }
 bls = { workspace = true }
 criterion = { workspace = true }
+ssz_types = { workspace = true }
 store = { workspace = true }
 tokio = { workspace = true }
+tree_hash = { workspace = true }
 
 [[bench]]
 name = "benches"

@@ -3913,16 +3913,20 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 name = "fast_confirmation"
 version = "0.1.0"
 dependencies = [
+ "bls",
  "criterion",
  "ethereum_hashing",
  "fixed_bytes",
  "metrics",
  "proto_array",
  "safe_arith",
+ "ssz_types",
  "state_processing",
  "strum",
  "tracing",
+ "tree_hash",
  "types",
+ "xmss",
 ]
 
 [[package]]
@@ -4105,11 +4109,13 @@ dependencies = [
  "logging",
  "metrics",
  "proto_array",
+ "ssz_types",
  "state_processing",
  "store",
  "superstruct",
  "tokio",
  "tracing",
+ "tree_hash",
  "types",
 ]
 

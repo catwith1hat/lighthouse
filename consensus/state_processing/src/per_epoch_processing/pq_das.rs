@@ -164,6 +164,185 @@ pub fn process_justification_and_finalization<E: EthSpec>(
     Ok(())
 }
 
+/// Pure read-only preview of `process_justification_and_finalization` for fork-choice unrealized
+/// checkpoints without mutating `state`.
+pub fn preview_justification_and_finalization<E: EthSpec>(
+    state: &BeaconState<E>,
+    block_root: Option<Hash256>,
+    spec: &ChainSpec,
+) -> Result<(Checkpoint, Checkpoint), Error> {
+    let BeaconState::PqDas(pq_state) = state else {
+        return Err(Error::BeaconStateError(
+            BeaconStateError::IncorrectStateVariant,
+        ));
+    };
+
+    let current_epoch = state.current_epoch();
+    let total_active_balance = match state.get_total_active_balance() {
+        Ok(total) => total,
+        Err(BeaconStateError::TotalActiveBalanceCacheUninitialized) => {
+            let mut sum = 0u64;
+            for validator in state.validators().iter() {
+                if validator.is_active_at(current_epoch) {
+                    sum.safe_add_assign(validator.effective_balance)?;
+                }
+            }
+            std::cmp::max(spec.effective_balance_increment, sum)
+        }
+        Err(e) => return Err(Error::BeaconStateError(e)),
+    };
+
+    let max_ffg_round_epochs = state.get_max_ffg_round_epochs(spec)?;
+    let current_target_balance =
+        get_round_target_balance(state, &pq_state.current_round_target_votes, spec)?;
+    let previous_target_balance =
+        get_round_target_balance(state, &pq_state.previous_round_target_votes, spec)?;
+    let epochs_elapsed = current_epoch
+        .as_u64()
+        .safe_sub(pq_state.current_round_start_epoch.as_u64())?
+        .safe_add(1)?;
+
+    let reached_supermajority =
+        u128::from(current_target_balance) * 3 >= u128::from(total_active_balance) * 2;
+    let timed_out = epochs_elapsed >= max_ffg_round_epochs;
+    if !(reached_supermajority || timed_out) {
+        return Ok((
+            pq_state.current_justified_checkpoint,
+            pq_state.finalized_checkpoint,
+        ));
+    }
+
+    let current_round = pq_state.current_ffg_round;
+    let old_prev_cp = pq_state.previous_justified_checkpoint;
+    let old_curr_cp = pq_state.current_justified_checkpoint;
+    let old_prev_round = pq_state.previous_justified_round;
+    let old_curr_round = pq_state.current_justified_round;
+
+    let mut current_justified_checkpoint = pq_state.current_justified_checkpoint;
+    let mut finalized_checkpoint = pq_state.finalized_checkpoint;
+    let mut justification_bits = pq_state.justification_bits.clone();
+
+    justification_bits.shift_up(1)?;
+    justification_bits.set(0, false)?;
+
+    if current_round > 1
+        && u128::from(previous_target_balance) * 3 >= u128::from(total_active_balance) * 2
+    {
+        current_justified_checkpoint = Checkpoint {
+            epoch: pq_state.previous_round_start_epoch,
+            root: pq_state.previous_round_target_root,
+        };
+        justification_bits.set(1, true)?;
+    }
+
+    if reached_supermajority {
+        let target_root = if pq_state.current_round_target_root != Hash256::ZERO {
+            pq_state.current_round_target_root
+        } else if state.slot() == pq_state.current_round_start_epoch.start_slot(E::slots_per_epoch())
+        {
+            block_root.unwrap_or(Hash256::ZERO)
+        } else {
+            state
+                .get_block_root_at_epoch(pq_state.current_round_start_epoch)
+                .copied()
+                .unwrap_or(Hash256::ZERO)
+        };
+        current_justified_checkpoint = Checkpoint {
+            epoch: pq_state.current_round_start_epoch,
+            root: target_root,
+        };
+        justification_bits.set(0, true)?;
+    }
+
+    let bit = |i: usize| -> Result<bool, Error> {
+        justification_bits
+            .get(i)
+            .map_err(Error::InvalidJustificationBit)
+    };
+
+    if bit(1)?
+        && bit(2)?
+        && bit(3)?
+        && old_prev_round > 0
+        && old_prev_round.safe_add(3)? == current_round
+    {
+        finalized_checkpoint = old_prev_cp;
+    }
+    if bit(1)?
+        && bit(2)?
+        && old_prev_round > 0
+        && old_prev_round.safe_add(2)? == current_round
+    {
+        finalized_checkpoint = old_prev_cp;
+    }
+    if bit(0)?
+        && bit(1)?
+        && bit(2)?
+        && old_curr_round > 0
+        && old_curr_round.safe_add(2)? == current_round
+    {
+        finalized_checkpoint = old_curr_cp;
+    }
+    if bit(0)?
+        && bit(1)?
+        && old_curr_round > 0
+        && old_curr_round.safe_add(1)? == current_round
+    {
+        finalized_checkpoint = old_curr_cp;
+    }
+
+    Ok((current_justified_checkpoint, finalized_checkpoint))
+}
+
+/// Return `true` iff an exchange/bridge supernode subscribing to all `PQ_DAS_SUBNET_COUNT`
+/// subnets has observed verified slashable target votes from >= 2/3 of total active effective
+/// balance.
+pub fn is_supernode_ffg_confirmed<E: EthSpec>(
+    state: &BeaconState<E>,
+    supernode_target_votes: impl IntoIterator<Item = u64>,
+    spec: &ChainSpec,
+) -> Result<bool, BeaconStateError> {
+    let epoch = state.current_epoch();
+    let validators = state.validators();
+    let mut active_unslashed_voters = BTreeSet::new();
+    for idx in supernode_target_votes {
+        let idx = idx as usize;
+        if let Some(validator) = validators.get(idx)
+            && validator.is_active_at(epoch)
+            && !validator.slashed
+        {
+            active_unslashed_voters.insert(idx);
+        }
+    }
+    if active_unslashed_voters.is_empty() {
+        return Ok(false);
+    }
+
+    let mut raw_voted = 0u64;
+    for idx in active_unslashed_voters {
+        if let Some(validator) = validators.get(idx) {
+            raw_voted.safe_add_assign(validator.effective_balance)?;
+        }
+    }
+    let voted_balance = std::cmp::max(spec.effective_balance_increment, raw_voted);
+
+    let total_active_balance = match state.get_total_active_balance() {
+        Ok(total) => total,
+        Err(BeaconStateError::TotalActiveBalanceCacheUninitialized) => {
+            let mut sum = 0u64;
+            for validator in validators.iter() {
+                if validator.is_active_at(epoch) {
+                    sum.safe_add_assign(validator.effective_balance)?;
+                }
+            }
+            std::cmp::max(spec.effective_balance_increment, sum)
+        }
+        Err(e) => return Err(e),
+    };
+
+    Ok(u128::from(voted_balance) * 3 >= u128::from(total_active_balance) * 2)
+}
+
 /// Collect the deduplicated map of `(validator_index -> committee_count)` audited in
 /// `previous_epoch`.
 fn audited_indices_previous_epoch<E: EthSpec>(
