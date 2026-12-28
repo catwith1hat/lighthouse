@@ -20,6 +20,8 @@ mod debug_fork_choice;
 mod light_client;
 mod metrics;
 mod peer;
+#[cfg(test)]
+mod pq_das_tests;
 mod produce_block;
 mod proposer_duties;
 mod ptc_duties;
@@ -193,10 +195,22 @@ impl From<String> for Error {
 fn block_header_and_signature<E: EthSpec>(
     block: &SignedBlindedBeaconBlock<E>,
 ) -> Result<api_types::BlockHeaderAndSignature, Rejection> {
-    let signature = match (block.signature_izar(), block.signature()) {
-        (Ok(signature), _) => api_types::BlockSignatureBytes::Xmss(Box::new(signature.clone())),
-        (_, Ok(signature)) => api_types::BlockSignatureBytes::from(signature.clone()),
-        (Err(_), Err(e)) => {
+    let signature = match (
+        block.signature_pq_das(),
+        block.signature_izar(),
+        block.signature(),
+    ) {
+        (Ok(signature), _, _) => api_types::BlockSignatureBytes::from_consensus_signature(
+            signature,
+        )
+        .ok_or_else(|| {
+            warp_utils::reject::custom_server_error(
+                "pq_das block has invalid consensus signature length".to_string(),
+            )
+        })?,
+        (_, Ok(signature), _) => api_types::BlockSignatureBytes::Xmss(Box::new(signature.clone())),
+        (_, _, Ok(signature)) => api_types::BlockSignatureBytes::from(signature.clone()),
+        (Err(_), Err(_), Err(e)) => {
             return Err(warp_utils::reject::custom_server_error(format!(
                 "block has no signature: {e:?}"
             )));
@@ -1504,11 +1518,14 @@ pub async fn serve<T: BeaconChainTypes>(
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     let slot = query.slot.or_else(|| chain.slot().ok()).unwrap_or_default();
                     let cache = &chain.gossip_verified_proposer_preferences_cache;
-                    if chain
-                        .spec
-                        .fork_name_at_slot::<T::EthSpec>(slot)
-                        .izar_enabled()
-                    {
+                    let fork = chain.spec.fork_name_at_slot::<T::EthSpec>(slot);
+                    if fork.pq_das_enabled() {
+                        preferences_response(
+                            cache.get_filtered_pq_das(query.slot, query.dependent_root),
+                            accept_header,
+                            ForkName::PqDas,
+                        )
+                    } else if fork.izar_enabled() {
                         preferences_response(
                             cache.get_filtered_izar(query.slot, query.dependent_root),
                             accept_header,
@@ -1559,6 +1576,14 @@ pub async fn serve<T: BeaconChainTypes>(
         &beacon_pool_path_v2,
     );
 
+    let post_beacon_pool_attestations_v2_ssz = post_beacon_pool_attestations_v2_ssz(
+        eth_v2.clone(),
+        optional_consensus_version_header_filter.clone(),
+        task_spawner_filter.clone(),
+        chain_filter.clone(),
+        network_tx_filter.clone(),
+    );
+
     // GET beacon/pool/attestations?committee_index,slot
     let get_beacon_pool_attestations = get_beacon_pool_attestations(&beacon_pool_path_any);
 
@@ -1602,6 +1627,7 @@ pub async fn serve<T: BeaconChainTypes>(
     // POST beacon/pool/payload_attestations (SSZ)
     let post_beacon_pool_payload_attestations_ssz = post_beacon_pool_payload_attestations_ssz(
         eth_v1.clone(),
+        optional_consensus_version_header_filter.clone(),
         task_spawner_filter.clone(),
         chain_filter.clone(),
         network_tx_filter.clone(),
@@ -1796,7 +1822,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
-                    utils::reject_if_removed_in_izar_now(&chain, "light client data")?;
+                    utils::reject_if_removed_in_pq_fork_now(&chain, "light client data")?;
                     get_light_client_bootstrap::<T>(chain, &block_root, accept_header)
                 })
             },
@@ -1816,7 +1842,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
-                    utils::reject_if_removed_in_izar_now(&chain, "light client data")?;
+                    utils::reject_if_removed_in_pq_fork_now(&chain, "light client data")?;
                     let update = chain
                         .light_client_server_cache
                         .get_latest_optimistic_update()
@@ -1865,7 +1891,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
-                    utils::reject_if_removed_in_izar_now(&chain, "light client data")?;
+                    utils::reject_if_removed_in_pq_fork_now(&chain, "light client data")?;
                     let update = chain
                         .light_client_server_cache
                         .get_latest_finality_update()
@@ -1916,7 +1942,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
-                    utils::reject_if_removed_in_izar_now(&chain, "light client data")?;
+                    utils::reject_if_removed_in_pq_fork_now(&chain, "light client data")?;
                     get_light_client_updates::<T>(chain, query, accept_header)
                 })
             },
@@ -2005,7 +2031,7 @@ pub async fn serve<T: BeaconChainTypes>(
              block_id: BlockId,
              validators: Vec<ValidatorId>| {
                 task_spawner.blocking_json_task(Priority::P1, move || {
-                    utils::reject_if_removed_in_izar_now(&chain, "sync committee rewards")?;
+                    utils::reject_if_removed_in_pq_fork_now(&chain, "sync committee rewards")?;
                     let (rewards, execution_optimistic, finalized) =
                         sync_committee_rewards::compute_sync_committee_rewards(
                             chain, block_id, validators,
@@ -3588,6 +3614,7 @@ pub async fn serve<T: BeaconChainTypes>(
                             .uor(post_beacon_blinded_blocks_v2_ssz)
                             .uor(post_beacon_execution_payload_envelopes_ssz)
                             .uor(post_beacon_execution_payload_bids_ssz)
+                            .uor(post_beacon_pool_attestations_v2_ssz)
                             .uor(post_beacon_pool_payload_attestations_ssz)
                             .uor(post_beacon_execution_proofs)
                             .uor(post_validator_proposer_preferences_ssz),

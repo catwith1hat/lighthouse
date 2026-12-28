@@ -9,10 +9,11 @@ use std::sync::Arc;
 use types::{
     Address, Attestation, AttestationData, BlindedBeaconBlock, Epoch, EthSpec,
     ExecutionPayloadEnvelope, Graffiti, Hash256, PayloadAttestationData, PayloadAttestationMessage,
-    PayloadAttestationMessageIzar, ProposerPreferences, SelectionProof, SignedAggregateAndProof,
-    SignedBlindedBeaconBlock, SignedContributionAndProof, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences, SignedProposerPreferencesIzar, SignedValidatorRegistrationData,
-    SingleAttestation, SingleAttestationIzar, Slot, SyncCommitteeContribution,
+    PayloadAttestationMessageIzar, PayloadAttestationMessagePqDas, ProposerPreferences,
+    SelectionProof, SignedAggregateAndProof, SignedBlindedBeaconBlock, SignedContributionAndProof,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedProposerPreferencesIzar,
+    SignedProposerPreferencesPqDas, SignedValidatorRegistrationData, SingleAttestation,
+    SingleAttestationIzar, SingleAttestationSubmissionPqDas, Slot, SyncCommitteeContribution,
     SyncCommitteeMessage, SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData, VrfProof,
 };
 
@@ -176,6 +177,12 @@ pub trait ValidatorStore: Send + Sync {
 
     fn set_validator_index(&self, validator_pubkey: &PublicKeyBytes, index: u64);
 
+    fn set_validator_pq_activation_epoch(&self, _pubkey: &PublicKeyBytes, _epoch: Option<Epoch>) {}
+
+    fn is_pq_active_at_epoch(&self, _pubkey: &PublicKeyBytes, _epoch: Epoch) -> bool {
+        false
+    }
+
     /// Sign `block` and apply slashing protection. A block of the Izar fork gets an XMSS
     /// signature.
     ///
@@ -206,6 +213,16 @@ pub trait ValidatorStore: Send + Sync {
         self: &Arc<Self>,
         _attestations: Vec<AttestationToSign>,
     ) -> impl Stream<Item = Result<Vec<SingleAttestationIzar>, Error<Self::Error>>> + Send {
+        futures::stream::once(std::future::ready(Err(Error::IzarNotImplemented)))
+    }
+
+    /// Sign `pq_das` attestations, attaching both BLS and leanXMSS signatures when the validator
+    /// has both keys (or whichever single key it holds).
+    fn sign_pq_das_attestations(
+        self: &Arc<Self>,
+        _attestations: Vec<AttestationToSign>,
+    ) -> impl Stream<Item = Result<Vec<SingleAttestationSubmissionPqDas>, Error<Self::Error>>> + Send
+    {
         futures::stream::once(std::future::ready(Err(Error::IzarNotImplemented)))
     }
 
@@ -283,6 +300,16 @@ pub trait ValidatorStore: Send + Sync {
         std::future::ready(Err(Error::IzarNotImplemented))
     }
 
+    /// Sign a `pq_das` payload timeliness attestation message in dual BLS/leanXMSS mode.
+    fn sign_pq_das_payload_attestation(
+        &self,
+        _validator_pubkey: PublicKeyBytes,
+        _data: PayloadAttestationData,
+    ) -> impl Future<Output = Result<PayloadAttestationMessagePqDas, Error<Self::Error>>> + Send
+    {
+        std::future::ready(Err(Error::IzarNotImplemented))
+    }
+
     /// Sign a `ProposerPreferences` message.
     fn sign_proposer_preferences(
         &self,
@@ -299,6 +326,16 @@ pub trait ValidatorStore: Send + Sync {
         _validator_pubkey: PublicKeyBytes,
         _preferences: ProposerPreferences,
     ) -> impl Future<Output = Result<SignedProposerPreferencesIzar, Error<Self::Error>>> + Send
+    {
+        std::future::ready(Err(Error::IzarNotImplemented))
+    }
+
+    /// Sign `pq_das` proposer preferences in dual BLS/leanXMSS mode.
+    fn sign_pq_das_proposer_preferences(
+        &self,
+        _validator_pubkey: PublicKeyBytes,
+        _preferences: ProposerPreferences,
+    ) -> impl Future<Output = Result<SignedProposerPreferencesPqDas, Error<Self::Error>>> + Send
     {
         std::future::ready(Err(Error::IzarNotImplemented))
     }

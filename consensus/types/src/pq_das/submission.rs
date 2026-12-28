@@ -72,6 +72,48 @@ pub struct SingleAttestationSubmissionPqDas {
 }
 
 impl SingleAttestationSubmissionPqDas {
+    /// Construct a `SingleAttestationSubmissionPqDas` from optional raw BLS (96 B) and XMSS
+    /// (2,264 B) signature slices, validating lengths and requiring at least one signature.
+    pub fn new(
+        committee_index: u64,
+        attester_index: u64,
+        data: AttestationData,
+        bls_bytes: Option<&[u8]>,
+        xmss_bytes: Option<&[u8]>,
+    ) -> Result<Self, SingleAttestationSubmissionError> {
+        let bls_signature = match bls_bytes {
+            Some(bytes) if bytes.len() == BLS_SIGNATURE_SIZE => {
+                VariableList::new(bytes.to_vec()).expect("96 bytes fits in U96")
+            }
+            Some(bytes) => {
+                return Err(SingleAttestationSubmissionError::InvalidBlsSignatureLength(
+                    bytes.len(),
+                ));
+            }
+            None => VariableList::empty(),
+        };
+        let xmss_signature = match xmss_bytes {
+            Some(bytes) if bytes.len() == XMSS_SIGNATURE_SIZE => {
+                VariableList::new(bytes.to_vec()).expect("2264 bytes fits in XmssSignatureLimit")
+            }
+            Some(bytes) => {
+                return Err(SingleAttestationSubmissionError::InvalidXmssSignatureLength(
+                    bytes.len(),
+                ));
+            }
+            None => VariableList::empty(),
+        };
+        let submission = Self {
+            committee_index,
+            attester_index,
+            data,
+            bls_signature,
+            xmss_signature,
+        };
+        submission.validate_syntactic()?;
+        Ok(submission)
+    }
+
     /// Syntactically validate signature lengths and ensure at least one signature is present.
     pub fn validate_syntactic(&self) -> Result<(), SingleAttestationSubmissionError> {
         let bls_len = self.bls_signature.len();

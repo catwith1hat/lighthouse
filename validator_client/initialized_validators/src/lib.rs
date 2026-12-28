@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 use types::graffiti::GraffitiString;
-use types::{Address, Graffiti};
+use types::{Address, Epoch, Graffiti};
 use url::{ParseError, Url};
 use validator_dir::Builder as ValidatorDirBuilder;
 use zeroize::Zeroizing;
@@ -155,6 +155,8 @@ pub struct InitializedValidator {
     signing_method: Option<Arc<SigningMethod>>,
     /// Signs with the validator's post-quantum keys, from the Izar fork on.
     pq: Option<Arc<PqSigner>>,
+    /// Epoch at which the validator transitions to post-quantum mode in `pq_das`.
+    pq_activation_epoch: Option<Epoch>,
     graffiti: Option<Graffiti>,
     suggested_fee_recipient: Option<Address>,
     gas_limit: Option<u64>,
@@ -185,6 +187,18 @@ impl InitializedValidator {
     /// The validator's post-quantum signer, if it has one.
     pub fn pq_signer(&self) -> Option<&Arc<PqSigner>> {
         self.pq.as_ref()
+    }
+
+    pub fn has_signing_method(&self) -> bool {
+        self.signing_method.is_some()
+    }
+
+    pub fn get_pq_activation_epoch(&self) -> Option<Epoch> {
+        self.pq_activation_epoch
+    }
+
+    pub fn set_pq_activation_epoch(&mut self, epoch: Option<Epoch>) {
+        self.pq_activation_epoch = epoch;
     }
 
     pub fn get_suggested_fee_recipient(&self) -> Option<Address> {
@@ -381,6 +395,7 @@ impl InitializedValidator {
         Ok(Self {
             signing_method: Some(Arc::new(signing_method)),
             pq: None,
+            pq_activation_epoch: None,
             graffiti: def.graffiti.map(Into::into),
             suggested_fee_recipient: def.suggested_fee_recipient,
             gas_limit: def.gas_limit,
@@ -587,6 +602,7 @@ impl InitializedValidators {
             .or_insert_with(|| InitializedValidator {
                 signing_method: None,
                 pq: None,
+                pq_activation_epoch: None,
                 graffiti: None,
                 suggested_fee_recipient: None,
                 gas_limit: None,
@@ -628,6 +644,28 @@ impl InitializedValidators {
         self.validators
             .get(validator_pubkey)
             .and_then(|validator| validator.pq_signer().cloned())
+    }
+
+    pub fn has_signing_method(&self, validator_pubkey: &PublicKeyBytes) -> bool {
+        self.validators
+            .get(validator_pubkey)
+            .is_some_and(InitializedValidator::has_signing_method)
+    }
+
+    pub fn get_pq_activation_epoch(&self, validator_pubkey: &PublicKeyBytes) -> Option<Epoch> {
+        self.validators
+            .get(validator_pubkey)
+            .and_then(InitializedValidator::get_pq_activation_epoch)
+    }
+
+    pub fn set_pq_activation_epoch(
+        &mut self,
+        validator_pubkey: &PublicKeyBytes,
+        epoch: Option<Epoch>,
+    ) {
+        if let Some(validator) = self.validators.get_mut(validator_pubkey) {
+            validator.set_pq_activation_epoch(epoch);
+        }
     }
 
     /// The post-quantum signers of the enabled validators, each with the public key that names

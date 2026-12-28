@@ -13,7 +13,10 @@ use parking_lot::{Mutex, RwLock};
 use slot_clock::SlotClock;
 use state_processing::builder_deposits_cache::OnboardBuildersCache;
 use tracing::debug;
-use types::{ChainSpec, EthSpec, Hash256, ProposerPreferences, SignedProposerPreferences, Slot};
+use types::{
+    ChainSpec, Domain, EthSpec, Hash256, ProposerPreferences, SignedProposerPreferences,
+    SignedRoot, Slot,
+};
 
 /// Verify that proposer preferences are consistent with the current chain state
 pub(crate) fn verify_preferences_consistency<E: EthSpec>(
@@ -311,6 +314,53 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         if !ctx
             .gossip_verified_proposer_preferences_cache
             .insert_izar(signed)
+        {
+            return Err(ProposerPreferencesError::AlreadySeen {
+                validator_index,
+                proposal_slot,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn verify_proposer_preferences_pq_das_for_gossip(
+        &self,
+        signed: Arc<types::SignedProposerPreferencesPqDas>,
+    ) -> Result<(), ProposerPreferencesError> {
+        let ctx = self.proposer_preferences_gossip_verification_context();
+        let fork = GossipVerifiedProposerPreferences::verify_message(&signed.message, &ctx)?;
+        let proposal_slot = signed.message.proposal_slot;
+        let validator_index = signed.message.validator_index;
+        let proposal_epoch = proposal_slot.epoch(T::EthSpec::slots_per_epoch());
+        if !ctx
+            .spec
+            .fork_name_at_slot::<T::EthSpec>(proposal_slot)
+            .pq_das_enabled()
+        {
+            return Err(ProposerPreferencesError::BadSignature);
+        }
+        let domain = ctx.spec.get_domain(
+            proposal_epoch,
+            Domain::ProposerPreferences,
+            &fork,
+            ctx.genesis_validators_root,
+        );
+        let signing_root = signed.message.signing_root(domain);
+        let head = ctx.canonical_head.cached_head();
+        let valid = state_processing::per_block_processing::pq_das::verify_validator_signature_pq_das(
+            &head.snapshot.beacon_state,
+            validator_index as usize,
+            proposal_epoch,
+            signing_root,
+            &signed.signature,
+        )
+        .map_err(|_| ProposerPreferencesError::BadSignature)?;
+        if !valid {
+            return Err(ProposerPreferencesError::BadSignature);
+        }
+        if !ctx
+            .gossip_verified_proposer_preferences_cache
+            .insert_pq_das(signed)
         {
             return Err(ProposerPreferencesError::AlreadySeen {
                 validator_index,

@@ -252,10 +252,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
         beacon_node_data: Option<(usize, Hash256)>,
     ) -> Result<(), String> {
         let slot = self.slot_clock.now().ok_or("Failed to read slot clock")?;
+        let fork = self.chain_spec.fork_name_at_slot::<S::E>(slot);
         let freshness = IzarDuty::new(
-            self.chain_spec
-                .fork_name_at_slot::<S::E>(slot)
-                .izar_enabled(),
+            fork.izar_enabled() || fork.pq_das_enabled(),
             slot,
             &self.slot_clock,
         )
@@ -401,14 +400,10 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                 .and_then(|offset| offset.checked_sub(self.chain_spec.get_slot_duration()))
                 .unwrap_or_else(|| Duration::from_secs(0));
 
-        // Attestations are not aggregated from Izar on: a validator is never an aggregator, so no
-        // aggregate is produced for any committee.
+        // Attestations are not aggregated from Izar on or in `pq_das`.
+        let slot_fork = self.chain_spec.fork_name_at_slot::<S::E>(slot);
         let aggregate_duties_by_committee_index: HashMap<CommitteeIndex, Vec<DutyAndProof>> =
-            if self
-                .chain_spec
-                .fork_name_at_slot::<S::E>(slot)
-                .izar_enabled()
-            {
+            if slot_fork.izar_enabled() || slot_fork.pq_das_enabled() {
                 HashMap::new()
             } else {
                 self.duties_service.attesters(slot).into_iter().fold(
@@ -589,6 +584,21 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
             .chain_spec
             .fork_name_at_slot::<S::E>(attestation_data.slot);
 
+        if fork_name.pq_das_enabled() {
+            if attestation_data.slot != slot {
+                return Err("PQ-DAS attestation data has the wrong slot".into());
+            }
+            return self
+                .sign_and_publish_pq_das_attestations(
+                    slot,
+                    attestations_to_sign,
+                    &attestation_data,
+                    fork_name,
+                    duty,
+                )
+                .await;
+        }
+
         if fork_name.izar_enabled() {
             if attestation_data.slot != slot {
                 return Err("Orbit attestation data has the wrong slot".into());
@@ -759,6 +769,126 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
 
         if !published_any {
             warn!("No attestations were published");
+        }
+        Ok(())
+    }
+
+    /// Signs `attestations_to_sign` in `pq_das` dual-signature mode and publishes each batch via
+    /// SSZ (falling back to JSON) to `POST /eth/v2/beacon/pool/attestations`.
+    async fn sign_and_publish_pq_das_attestations(
+        &self,
+        slot: Slot,
+        attestations_to_sign: Vec<AttestationToSign>,
+        attestation_data: &AttestationData,
+        fork_name: ForkName,
+        duty: &IzarDuty,
+    ) -> Result<(), String> {
+        let attestation_stream = self
+            .validator_store
+            .sign_pq_das_attestations(attestations_to_sign);
+        tokio::pin!(attestation_stream);
+
+        let mut published_any = false;
+        loop {
+            let next = match duty.wait(&self.slot_clock, attestation_stream.next()).await {
+                Ok(next) => next,
+                Err(error) if published_any => {
+                    debug!(%slot, ?error, "Stopped signing PQ-DAS attestations");
+                    break;
+                }
+                Err(error) => return Err(format!("PQ-DAS attestation duty: {error:?}")),
+            };
+            let Some(result) = next else { break };
+            match result {
+                Ok(batch) if !batch.is_empty() => {
+                    let submissions = batch.as_slice();
+                    let validator_indices = submissions
+                        .iter()
+                        .map(|submission| submission.attester_index)
+                        .collect::<Vec<_>>();
+                    let published_count = submissions.len();
+
+                    let ssz_result = self
+                        .beacon_nodes
+                        .request(ApiTopic::Attestations, |beacon_node| async move {
+                            duty.check(&self.slot_clock)
+                                .map_err(|error| format!("PQ-DAS attestation duty: {error:?}"))?;
+                            let _timer = validator_metrics::start_timer_vec(
+                                &validator_metrics::ATTESTATION_SERVICE_TIMES,
+                                &[validator_metrics::ATTESTATIONS_HTTP_POST],
+                            );
+                            beacon_node
+                                .post_beacon_pool_attestations_pq_das_ssz(submissions, fork_name)
+                                .await
+                                .map_err(|error| format!("{error:?}"))
+                        })
+                        .instrument(info_span!("publish_attestations", count = published_count))
+                        .await;
+
+                    let final_result = match ssz_result {
+                        Ok(()) => Ok(()),
+                        Err(ssz_err) => {
+                            if duty.check(&self.slot_clock).is_err() {
+                                Err(ssz_err)
+                            } else {
+                                debug!(%slot, error = %ssz_err, "SSZ publish failed, falling back to JSON");
+                                self.beacon_nodes
+                                    .request(ApiTopic::Attestations, |beacon_node| async move {
+                                        duty.check(&self.slot_clock).map_err(|error| {
+                                            format!("PQ-DAS attestation duty: {error:?}")
+                                        })?;
+                                        let _timer = validator_metrics::start_timer_vec(
+                                            &validator_metrics::ATTESTATION_SERVICE_TIMES,
+                                            &[validator_metrics::ATTESTATIONS_HTTP_POST],
+                                        );
+                                        beacon_node
+                                            .post_beacon_pool_attestations_pq_das(
+                                                submissions,
+                                                fork_name,
+                                            )
+                                            .await
+                                            .map_err(|error| format!("{error:?}"))
+                                    })
+                                    .instrument(info_span!(
+                                        "publish_attestations",
+                                        count = published_count
+                                    ))
+                                    .await
+                            }
+                        }
+                    };
+
+                    match final_result {
+                        Ok(()) => {
+                            published_any = true;
+                            info!(
+                                count = published_count,
+                                validator_indices = ?validator_indices,
+                                head_block = ?attestation_data.beacon_block_root,
+                                committee_index = attestation_data.index,
+                                slot = attestation_data.slot.as_u64(),
+                                "type" = "unaggregated",
+                                "Successfully published PQ-DAS attestations"
+                            );
+                        }
+                        Err(e) => error!(
+                            error = %e,
+                            committee_index = attestation_data.index,
+                            slot = slot.as_u64(),
+                            "type" = "unaggregated",
+                            "Unable to publish PQ-DAS attestations"
+                        ),
+                    }
+                }
+                Err(e) => {
+                    crit!(error = ?e, "Failed to sign PQ-DAS attestations");
+                }
+                _ => {}
+            }
+        }
+
+        if !published_any {
+            warn!("No PQ-DAS attestations were published");
         }
         Ok(())
     }

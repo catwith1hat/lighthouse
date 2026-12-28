@@ -54,11 +54,11 @@ use types::{
     Attestation, AttestationData, AttestationRef, AttesterSlashing, ColumnIndex, DataColumnSidecar,
     DataColumnSubnetId, EthSpec, Hash256, IndexedAttestation, LightClientFinalityUpdate,
     LightClientOptimisticUpdate, PartialDataColumn, PayloadAttestationMessage,
-    PayloadAttestationMessageIzar, ProposerSlashing, ProposerSlashingIzar, SignedAggregateAndProof,
-    SignedBeaconBlock, SignedBlsToExecutionChange, SignedContributionAndProof,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedVoluntaryExit, SingleAttestation, SingleAttestationIzar, Slot, SubnetId,
-    SyncCommitteeMessage, SyncSubnetId, block::BlockImportSource, data::CellBitmap,
+    PayloadAttestationMessageIzar, PayloadAttestationMessagePqDas, ProposerSlashing,
+    ProposerSlashingIzar, SignedAggregateAndProof, SignedBeaconBlock, SignedBlsToExecutionChange,
+    SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, SingleAttestationIzar,
+    SingleAttestationPqDas, Slot, SubnetId, SyncCommitteeMessage, SyncSubnetId, block::BlockImportSource, data::CellBitmap,
     execution::SignedExecutionProofEnvelope,
 };
 
@@ -224,6 +224,12 @@ enum FailedAtt<E: EthSpec> {
         subnet_id: SubnetId,
         seen_timestamp: Duration,
     },
+    /// An unaggregated attestation of the `pq_das` fork.
+    UnaggregatePqDas {
+        attestation: Box<SingleAttestationPqDas>,
+        subnet_id: SubnetId,
+        seen_timestamp: Duration,
+    },
 }
 
 impl<E: EthSpec> FailedAtt<E> {
@@ -233,7 +239,9 @@ impl<E: EthSpec> FailedAtt<E> {
 
     pub fn kind(&self) -> &'static str {
         match self {
-            FailedAtt::Unaggregate { .. } | FailedAtt::UnaggregateIzar { .. } => "unaggregated",
+            FailedAtt::Unaggregate { .. }
+            | FailedAtt::UnaggregateIzar { .. }
+            | FailedAtt::UnaggregatePqDas { .. } => "unaggregated",
             FailedAtt::Aggregate { .. } => "aggregated",
         }
     }
@@ -242,6 +250,7 @@ impl<E: EthSpec> FailedAtt<E> {
         match self {
             FailedAtt::Unaggregate { attestation, .. } => &attestation.data,
             FailedAtt::UnaggregateIzar { attestation, .. } => &attestation.data,
+            FailedAtt::UnaggregatePqDas { attestation, .. } => &attestation.data,
             FailedAtt::Aggregate { attestation, .. } => attestation.message().aggregate().data(),
         }
     }
@@ -402,6 +411,65 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         self.apply_attestation_to_fork_choice(&verified_attestation, peer_id, beacon_block_root);
         self.chain
             .add_to_single_attestation_pool(&verified_attestation);
+
+        metrics::inc_counter(&metrics::BEACON_PROCESSOR_UNAGGREGATED_ATTESTATION_IMPORTED_TOTAL);
+    }
+
+    /// Process an unaggregated `pq_das` attestation received on gossip.
+    pub fn process_gossip_attestation_pq_das(
+        self: Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        attestation: Box<SingleAttestationPqDas>,
+        subnet_id: SubnetId,
+        reprocess_allowance: ReprocessAllowance,
+        seen_timestamp: Duration,
+    ) {
+        let verified_attestation = match self
+            .chain
+            .verify_single_attestation_pq_das_for_gossip(&attestation, Some(subnet_id))
+        {
+            Ok(verified_attestation) => verified_attestation,
+            Err(error) => {
+                self.handle_attestation_verification_failure(
+                    peer_id,
+                    message_id,
+                    FailedAtt::UnaggregatePqDas {
+                        attestation,
+                        subnet_id,
+                        seen_timestamp,
+                    },
+                    reprocess_allowance,
+                    error,
+                    seen_timestamp,
+                );
+                return;
+            }
+        };
+
+        let indexed_attestation = verified_attestation.indexed_attestation();
+        let beacon_block_root = indexed_attestation.data().beacon_block_root;
+
+        self.chain
+            .validator_monitor
+            .read()
+            .register_gossip_unaggregated_attestation(
+                seen_timestamp,
+                indexed_attestation,
+                &self.chain.slot_clock,
+            );
+
+        self.propagate_attestation_if_timely(
+            verified_attestation.attestation(),
+            message_id,
+            peer_id,
+        );
+
+        metrics::inc_counter(&metrics::BEACON_PROCESSOR_UNAGGREGATED_ATTESTATION_VERIFIED_TOTAL);
+
+        self.apply_attestation_to_fork_choice(&verified_attestation, peer_id, beacon_block_root);
+        self.chain
+            .add_to_single_attestation_pool_pq_das(&verified_attestation);
 
         metrics::inc_counter(&metrics::BEACON_PROCESSOR_UNAGGREGATED_ATTESTATION_IMPORTED_TOTAL);
     }
@@ -3217,6 +3285,29 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                                 }),
                             })
                         }
+                        FailedAtt::UnaggregatePqDas {
+                            attestation,
+                            subnet_id,
+                            seen_timestamp,
+                        } => {
+                            metrics::inc_counter(
+                                &metrics::BEACON_PROCESSOR_UNAGGREGATED_ATTESTATION_REQUEUED_TOTAL,
+                            );
+                            let processor = self.clone();
+                            ReprocessQueueMessage::UnknownBlockUnaggregate(QueuedUnaggregate {
+                                beacon_block_root: *beacon_block_root,
+                                process_fn: Box::new(move || {
+                                    processor.process_gossip_attestation_pq_das(
+                                        message_id,
+                                        peer_id,
+                                        attestation,
+                                        subnet_id,
+                                        reprocess_allowance.next_requeue(),
+                                        seen_timestamp,
+                                    )
+                                }),
+                            })
+                        }
                         FailedAtt::Aggregate {
                             attestation,
                             seen_timestamp,
@@ -3316,6 +3407,29 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                                 beacon_block_root: *beacon_block_root,
                                 process_fn: Box::new(move || {
                                     processor.process_gossip_attestation_izar(
+                                        message_id,
+                                        peer_id,
+                                        attestation,
+                                        subnet_id,
+                                        reprocess_allowance.next_requeue(),
+                                        seen_timestamp,
+                                    )
+                                }),
+                            })
+                        }
+                        FailedAtt::UnaggregatePqDas {
+                            attestation,
+                            subnet_id,
+                            seen_timestamp,
+                        } => {
+                            metrics::inc_counter(
+                                &metrics::BEACON_PROCESSOR_UNAGGREGATED_ATTESTATION_REQUEUED_TOTAL,
+                            );
+                            let processor = self.clone();
+                            ReprocessQueueMessage::UnknownPayloadUnaggregate(QueuedUnaggregate {
+                                beacon_block_root: *beacon_block_root,
+                                process_fn: Box::new(move || {
+                                    processor.process_gossip_attestation_pq_das(
                                         message_id,
                                         peer_id,
                                         attestation,
@@ -3658,7 +3772,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     }
                 }
             }
-            AttnError::SszTypesError(_) => {
+            AttnError::SszTypesError(_) | AttnError::Submission(_) => {
                 error!(
                     %peer_id,
                     block = ?beacon_block_root,
@@ -4972,6 +5086,76 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             .apply_payload_attestation_message_izar_to_fork_choice(&verified);
         self.log_payload_attestation_fork_choice_result(result, peer_id);
         // The PTC saw the payload but we have not: fetch it before we build on this block.
+        let data = &verified.payload_attestation_message().data;
+        if data.payload_present
+            && !self
+                .chain
+                .envelope_is_known_to_fork_choice(&data.beacon_block_root)
+        {
+            self.send_sync_message(SyncMessage::UnknownPayloadEnvelopeFromAttestation(
+                peer_id,
+                data.beacon_block_root,
+            ));
+        }
+    }
+
+    /// Process a payload attestation message of the `pq_das` fork received on gossip.
+    #[instrument(
+        level = "trace",
+        skip_all,
+        fields(
+            peer_id = %peer_id,
+            slot = %payload_attestation_message.data.slot,
+            validator_index = payload_attestation_message.validator_index,
+        )
+    )]
+    pub fn process_gossip_payload_attestation_pq_das(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        payload_attestation_message: Box<PayloadAttestationMessagePqDas>,
+        reprocess_allowance: ReprocessAllowance,
+    ) {
+        let message_slot = payload_attestation_message.data.slot;
+        let verified = match self
+            .chain
+            .verify_payload_attestation_message_pq_das_for_gossip(
+                payload_attestation_message.as_ref().clone(),
+            ) {
+            Ok(verified) => verified,
+            Err(error) => {
+                self.handle_payload_attestation_verification_failure(
+                    peer_id,
+                    message_id.clone(),
+                    error,
+                    message_slot,
+                    reprocess_allowance,
+                    move |processor, reprocess_allowance| {
+                        processor.process_gossip_payload_attestation_pq_das(
+                            message_id,
+                            peer_id,
+                            payload_attestation_message,
+                            reprocess_allowance,
+                        )
+                    },
+                );
+                return;
+            }
+        };
+
+        self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Accept);
+
+        if let Some(now) = self.chain.slot_clock.now_duration() {
+            metrics::observe_duration(
+                &metrics::BEACON_PROCESSOR_PAYLOAD_ATTESTATION_FORK_CHOICE_SLOT_START_DELAY_TIME,
+                get_slot_delay_ms(now, message_slot, &self.chain.slot_clock),
+            );
+        }
+
+        let result = self
+            .chain
+            .apply_payload_attestation_message_pq_das_to_fork_choice(&verified);
+        self.log_payload_attestation_fork_choice_result(result, peer_id);
         let data = &verified.payload_attestation_message().data;
         if data.payload_present
             && !self

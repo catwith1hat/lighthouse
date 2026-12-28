@@ -30,8 +30,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 use types::{
     Attestation, AttestationData, AttesterSlashing, ForkName, PayloadAttestationMessage,
-    PayloadAttestationMessageIzar, ProposerSlashing, ProposerSlashingIzar,
-    SignedBlsToExecutionChange, SignedVoluntaryExit, SyncCommitteeMessage,
+    PayloadAttestationMessageIzar, PayloadAttestationMessagePqDas, ProposerSlashing,
+    ProposerSlashingIzar, SignedBlsToExecutionChange, SignedVoluntaryExit, SingleAttestation,
+    SingleAttestationIzar, SingleAttestationSubmissionPqDas, SyncCommitteeMessage,
 };
 use warp::filters::BoxedFilter;
 use warp::http::response::Builder;
@@ -180,7 +181,7 @@ pub fn post_beacon_pool_sync_committees<T: BeaconChainTypes>(
              signatures: Vec<SyncCommitteeMessage>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
-                    utils::reject_if_removed_in_izar_now(&chain, "sync committee messages")?;
+                    utils::reject_if_removed_in_pq_fork_now(&chain, "sync committee messages")?;
                     sync_committees::process_sync_committee_signatures(
                         signatures, network_tx, &chain,
                     )?;
@@ -418,7 +419,9 @@ pub fn get_beacon_pool_attester_slashings<T: BeaconChainTypes>(
                     let slashings = slashings
                         .into_iter()
                         .filter(|slashing| {
-                            if fork_name.izar_enabled() {
+                            if fork_name.pq_das_enabled() {
+                                matches!(slashing, AttesterSlashing::PqDas(_))
+                            } else if fork_name.izar_enabled() {
                                 matches!(slashing, AttesterSlashing::Izar(_))
                             } else if fork_name.gloas_enabled() {
                                 matches!(slashing, AttesterSlashing::Gloas(_))
@@ -571,6 +574,31 @@ pub fn get_beacon_pool_attestations<T: BeaconChainTypes>(
                                 "unable to read slot clock".to_string(),
                             ))?;
                     let fork_name = chain.spec.fork_name_at_slot::<T::EthSpec>(current_slot);
+
+                    let require_version = match endpoint_version {
+                        V1 => ResponseIncludesVersion::No,
+                        V2 => ResponseIncludesVersion::Yes(fork_name),
+                        _ => return Err(unsupported_version_rejection(endpoint_version)),
+                    };
+
+                    if fork_name.pq_das_enabled() {
+                        let single_attestations = chain
+                            .single_attestation_pool_pq_das
+                            .read()
+                            .iter_single_attestations()
+                            .filter(|att| {
+                                let mut committee_indices = HashSet::new();
+                                committee_indices.insert(att.committee_index);
+                                query_filter(&att.data, committee_indices)
+                            })
+                            .collect::<Vec<_>>();
+                        let res = beacon_response(require_version, &single_attestations);
+                        return Ok(add_consensus_version_header(
+                            warp::reply::json(&res).into_response(),
+                            fork_name,
+                        ));
+                    }
+
                     let attestations = attestations
                         .into_iter()
                         .filter(|att| {
@@ -583,12 +611,6 @@ pub fn get_beacon_pool_attestations<T: BeaconChainTypes>(
                             }
                         })
                         .collect::<Vec<_>>();
-
-                    let require_version = match endpoint_version {
-                        V1 => ResponseIncludesVersion::No,
-                        V2 => ResponseIncludesVersion::Yes(fork_name),
-                        _ => return Err(unsupported_version_rejection(endpoint_version)),
-                    };
 
                     let res = beacon_response(require_version, &attestations);
                     Ok(add_consensus_version_header(
@@ -610,37 +632,170 @@ pub fn post_beacon_pool_attestations_v2<T: BeaconChainTypes>(
         .clone()
         .and(warp::path("attestations"))
         .and(warp::path::end())
-        .and(warp_utils::json::json::<SingleAttestations>())
+        .and(warp_utils::json::json::<serde_json::Value>())
         .and(optional_consensus_version_header_filter)
         .and(network_tx_filter.clone())
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
-             attestations: SingleAttestations,
-             _fork_name: Option<ForkName>,
+             body_json: serde_json::Value,
+             consensus_version: Option<ForkName>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| async move {
-                // The attestations of the Izar fork carry XMSS signatures. An attestation whose
-                // signature is not of the scheme of the fork of its slot fails verification.
-                let result = match attestations {
-                    SingleAttestations::Bls(attestations) => {
-                        crate::publish_attestations::publish_attestations(
-                            task_spawner,
-                            chain,
-                            attestations,
-                            network_tx,
-                            true,
-                        )
-                        .await
+                let use_pq_das = if let Some(fork_name) = consensus_version {
+                    fork_name.pq_das_enabled()
+                } else {
+                    utils::pq_das_enabled_now(&chain)
+                        && body_json.as_array().is_some_and(|items| {
+                            !items.is_empty()
+                                && items.iter().all(|item| item.get("signature").is_none())
+                        })
+                };
+
+                let result = if use_pq_das {
+                    match body_json.as_array() {
+                        None => Err(warp_utils::reject::custom_bad_request(
+                            "expected a JSON array of SingleAttestationSubmission objects".into(),
+                        )),
+                        Some(items) => {
+                            let parsed = items
+                                .iter()
+                                .cloned()
+                                .map(|item| {
+                                    serde_json::from_value::<SingleAttestationSubmissionPqDas>(item)
+                                        .map_err(|e| e.to_string())
+                                })
+                                .collect::<Vec<_>>();
+                            crate::publish_attestations::publish_attestations_with_results(
+                                task_spawner,
+                                chain,
+                                parsed,
+                                network_tx,
+                                true,
+                            )
+                            .await
+                        }
                     }
-                    SingleAttestations::Izar(attestations) => {
-                        crate::publish_attestations::publish_attestations(
-                            task_spawner,
-                            chain,
-                            attestations,
-                            network_tx,
-                            true,
-                        )
-                        .await
+                } else {
+                    match serde_json::from_value::<SingleAttestations>(body_json) {
+                        Err(e) => Err(warp_utils::reject::custom_bad_request(format!(
+                            "invalid attestations JSON: {e}"
+                        ))),
+                        Ok(SingleAttestations::Bls(attestations)) => {
+                            crate::publish_attestations::publish_attestations(
+                                task_spawner,
+                                chain,
+                                attestations,
+                                network_tx,
+                                true,
+                            )
+                            .await
+                        }
+                        Ok(SingleAttestations::Izar(attestations)) => {
+                            crate::publish_attestations::publish_attestations(
+                                task_spawner,
+                                chain,
+                                attestations,
+                                network_tx,
+                                true,
+                            )
+                            .await
+                        }
+                        Ok(SingleAttestations::PqDas(attestations)) => {
+                            crate::publish_attestations::publish_attestations(
+                                task_spawner,
+                                chain,
+                                attestations,
+                                network_tx,
+                                true,
+                            )
+                            .await
+                        }
+                    }
+                }
+                .map(|()| warp::reply::json(&()));
+                convert_rejection(result).await
+            },
+        )
+        .boxed()
+}
+
+/// POST v2/beacon/pool/attestations (SSZ)
+pub fn post_beacon_pool_attestations_v2_ssz<T: BeaconChainTypes>(
+    eth_v2: BoxedFilter<()>,
+    optional_consensus_version_header_filter: OptionalConsensusVersionHeaderFilter,
+    task_spawner_filter: TaskSpawnerFilter<T>,
+    chain_filter: ChainFilter<T>,
+    network_tx_filter: NetworkTxFilter<T>,
+) -> ResponseFilter {
+    eth_v2
+        .and(warp::path("beacon"))
+        .and(warp::path("pool"))
+        .and(warp::path("attestations"))
+        .and(warp::path::end())
+        .and(warp::body::bytes())
+        .and(optional_consensus_version_header_filter)
+        .and(task_spawner_filter)
+        .and(chain_filter)
+        .and(network_tx_filter)
+        .then(
+            |body_bytes: Bytes,
+             consensus_version: Option<ForkName>,
+             task_spawner: TaskSpawner<T::EthSpec>,
+             chain: Arc<BeaconChain<T>>,
+             network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| async move {
+                let effective_fork = consensus_version.or_else(|| {
+                    chain
+                        .slot()
+                        .ok()
+                        .map(|slot| chain.spec.fork_name_at_slot::<T::EthSpec>(slot))
+                });
+                let result = if effective_fork.is_some_and(ForkName::pq_das_enabled) {
+                    match Vec::<SingleAttestationSubmissionPqDas>::from_ssz_bytes(&body_bytes) {
+                        Ok(submissions) => {
+                            crate::publish_attestations::publish_attestations(
+                                task_spawner,
+                                chain,
+                                submissions,
+                                network_tx,
+                                true,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(warp_utils::reject::custom_bad_request(format!(
+                            "invalid SSZ SingleAttestationSubmission list: {e:?}"
+                        ))),
+                    }
+                } else if effective_fork.is_some_and(ForkName::izar_enabled) {
+                    match Vec::<SingleAttestationIzar>::from_ssz_bytes(&body_bytes) {
+                        Ok(attestations) => {
+                            crate::publish_attestations::publish_attestations(
+                                task_spawner,
+                                chain,
+                                attestations,
+                                network_tx,
+                                true,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(warp_utils::reject::custom_bad_request(format!(
+                            "invalid SSZ SingleAttestationIzar list: {e:?}"
+                        ))),
+                    }
+                } else {
+                    match Vec::<SingleAttestation>::from_ssz_bytes(&body_bytes) {
+                        Ok(attestations) => {
+                            crate::publish_attestations::publish_attestations(
+                                task_spawner,
+                                chain,
+                                attestations,
+                                network_tx,
+                                true,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(warp_utils::reject::custom_bad_request(format!(
+                            "invalid SSZ SingleAttestation list: {e:?}"
+                        ))),
                     }
                 }
                 .map(|()| warp::reply::json(&()));
@@ -711,21 +866,52 @@ pub fn post_beacon_pool_payload_attestations<T: BeaconChainTypes>(
         .clone()
         .and(warp::path("payload_attestations"))
         .and(warp::path::end())
-        .and(warp_utils::json::json())
+        .and(warp_utils::json::json::<serde_json::Value>())
         .and(optional_consensus_version_header_filter)
         .and(network_tx_filter.clone())
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
-             messages: PayloadAttestationMessages,
-             _fork_name: Option<ForkName>,
+             body_json: serde_json::Value,
+             consensus_version: Option<ForkName>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
-                task_spawner.blocking_json_task(Priority::P0, move || match messages {
-                    PayloadAttestationMessages::Bls(messages) => {
-                        publish_payload_attestation_messages(&chain, &network_tx, messages)
+                task_spawner.blocking_json_task(Priority::P0, move || {
+                    let use_pq_das = consensus_version
+                        .map(ForkName::pq_das_enabled)
+                        .unwrap_or_else(|| utils::pq_das_enabled_now(&chain));
+                    if use_pq_das {
+                        let messages: Vec<PayloadAttestationMessagePqDas> =
+                            serde_json::from_value(body_json).map_err(|e| {
+                                warp_utils::reject::custom_bad_request(format!(
+                                    "invalid pq_das payload attestations JSON: {e}"
+                                ))
+                            })?;
+                        return publish_payload_attestation_messages_pq_das(
+                            &chain,
+                            &network_tx,
+                            messages,
+                        );
                     }
-                    PayloadAttestationMessages::Izar(messages) => {
-                        publish_payload_attestation_messages_izar(&chain, &network_tx, messages)
+                    let messages: PayloadAttestationMessages = serde_json::from_value(body_json)
+                        .map_err(|e| {
+                            warp_utils::reject::custom_bad_request(format!(
+                                "invalid payload attestations JSON: {e}"
+                            ))
+                        })?;
+                    match messages {
+                        PayloadAttestationMessages::Bls(messages) => {
+                            publish_payload_attestation_messages(&chain, &network_tx, messages)
+                        }
+                        PayloadAttestationMessages::Izar(messages) => {
+                            publish_payload_attestation_messages_izar(&chain, &network_tx, messages)
+                        }
+                        PayloadAttestationMessages::PqDas(messages) => {
+                            publish_payload_attestation_messages_pq_das(
+                                &chain,
+                                &network_tx,
+                                messages,
+                            )
+                        }
                     }
                 })
             },
@@ -736,6 +922,7 @@ pub fn post_beacon_pool_payload_attestations<T: BeaconChainTypes>(
 /// POST beacon/pool/payload_attestations (SSZ)
 pub fn post_beacon_pool_payload_attestations_ssz<T: BeaconChainTypes>(
     eth_v1: EthV1Filter,
+    optional_consensus_version_header_filter: OptionalConsensusVersionHeaderFilter,
     task_spawner_filter: TaskSpawnerFilter<T>,
     chain_filter: ChainFilter<T>,
     network_tx_filter: NetworkTxFilter<T>,
@@ -746,24 +933,38 @@ pub fn post_beacon_pool_payload_attestations_ssz<T: BeaconChainTypes>(
         .and(warp::path("payload_attestations"))
         .and(warp::path::end())
         .and(warp::body::bytes())
+        .and(optional_consensus_version_header_filter)
         .and(task_spawner_filter)
         .and(chain_filter)
         .and(network_tx_filter)
         .then(
             |body_bytes: Bytes,
+             consensus_version: Option<ForkName>,
              task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
-                    // A payload attestation message is for the current slot, so the fork of
-                    // that slot says which signature scheme the messages of the body use.
-                    let izar_enabled = chain.slot().is_ok_and(|current_slot| {
+                    let effective_fork = consensus_version.or_else(|| {
                         chain
-                            .spec
-                            .fork_name_at_slot::<T::EthSpec>(current_slot)
-                            .izar_enabled()
+                            .slot()
+                            .ok()
+                            .map(|slot| chain.spec.fork_name_at_slot::<T::EthSpec>(slot))
                     });
-                    if izar_enabled {
+                    if effective_fork.is_some_and(ForkName::pq_das_enabled) {
+                        let messages =
+                            Vec::<PayloadAttestationMessagePqDas>::from_ssz_bytes(&body_bytes)
+                                .map_err(|e| {
+                                    warp_utils::reject::custom_bad_request(format!(
+                                        "invalid SSZ: {e:?}"
+                                    ))
+                                })?;
+                        return publish_payload_attestation_messages_pq_das(
+                            &chain,
+                            &network_tx,
+                            messages,
+                        );
+                    }
+                    if effective_fork.is_some_and(ForkName::izar_enabled) {
                         let messages = decode_ssz_items::<PayloadAttestationMessageIzar>(
                             &body_bytes,
                             "PayloadAttestationMessage",
@@ -828,6 +1029,65 @@ fn publish_payload_attestation_messages_izar<T: BeaconChainTypes>(
 
                 if let Err(e) =
                     chain.apply_payload_attestation_message_izar_to_fork_choice(&verified)
+                {
+                    warn!(
+                        error = ?e,
+                        request_index = index,
+                        "Payload attestation invalid for fork choice"
+                    );
+                }
+            }
+            Err(PayloadAttestationError::PriorPayloadAttestationMessageKnown { .. }) => {
+                num_already_known += 1;
+            }
+            Err(e) => {
+                error!(
+                    error = ?e,
+                    request_index = index,
+                    "Failure verifying payload attestation for gossip"
+                );
+                failures.push(Failure::new(index, format!("{e:?}")));
+            }
+        }
+    }
+
+    if num_already_known > 0 {
+        debug!(
+            count = num_already_known,
+            "Some payload attestations already known"
+        );
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(warp_utils::reject::indexed_bad_request(
+            "error processing payload attestations".to_string(),
+            failures,
+        ))
+    }
+}
+
+/// Verifies `pq_das` payload attestation messages, publishes them on P2P, and applies them to
+/// fork choice.
+fn publish_payload_attestation_messages_pq_das<T: BeaconChainTypes>(
+    chain: &Arc<BeaconChain<T>>,
+    network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
+    messages: Vec<PayloadAttestationMessagePqDas>,
+) -> Result<(), warp::Rejection> {
+    let mut failures = vec![];
+    let mut num_already_known = 0;
+
+    for (index, message) in messages.into_iter().enumerate() {
+        match chain.verify_payload_attestation_message_pq_das_for_gossip(message.clone()) {
+            Ok(verified) => {
+                utils::publish_pubsub_message(
+                    network_tx,
+                    PubsubMessage::PayloadAttestationPqDas(Box::new(message)),
+                )?;
+
+                if let Err(e) =
+                    chain.apply_payload_attestation_message_pq_das_to_fork_choice(&verified)
                 {
                     warn!(
                         error = ?e,

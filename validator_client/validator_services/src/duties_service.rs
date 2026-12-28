@@ -1335,9 +1335,9 @@ async fn poll_beacon_attesters_for_epoch<S: ValidatorStore + 'static, T: SlotClo
     }
     drop(attesters);
 
-    // Attestations are not aggregated from Izar on: a validator is never an aggregator, so its
-    // duties of an Izar epoch get no selection proof.
-    if duties_service.spec.fork_name_at_epoch(epoch).izar_enabled() {
+    // Attestations are not aggregated from Izar on or in `pq_das`.
+    let epoch_fork = duties_service.spec.fork_name_at_epoch(epoch);
+    if epoch_fork.izar_enabled() || epoch_fork.pq_das_enabled() {
         return Ok(());
     }
 

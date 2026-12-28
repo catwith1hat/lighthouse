@@ -48,8 +48,10 @@ use std::future::Future;
 use std::time::Duration;
 use types::execution::SignedExecutionProofEnvelope;
 use types::{
-    PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage, ProposerPreferences,
-    SignedExecutionPayloadBid, SignedProposerPreferences, SignedProposerPreferencesIzar,
+    PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage,
+    PayloadAttestationMessagePqDas, ProposerPreferences, SignedExecutionPayloadBid,
+    SignedProposerPreferences, SignedProposerPreferencesIzar, SignedProposerPreferencesPqDas,
+    SingleAttestationSubmissionPqDas,
 };
 
 /// A homogeneous batch uses the signing scheme of its proposal epoch.
@@ -64,6 +66,12 @@ impl SignedPreferences for SignedProposerPreferences {
 }
 
 impl SignedPreferences for SignedProposerPreferencesIzar {
+    fn preferences(&self) -> &ProposerPreferences {
+        &self.message
+    }
+}
+
+impl SignedPreferences for SignedProposerPreferencesPqDas {
     fn preferences(&self) -> &ProposerPreferences {
         &self.message
     }
@@ -2042,6 +2050,58 @@ impl BeaconNodeHttpClient {
         Ok(())
     }
 
+    /// `POST v2/beacon/pool/attestations` (JSON) with dual-signature `pq_das` submissions.
+    pub async fn post_beacon_pool_attestations_pq_das(
+        &self,
+        attestations: &[SingleAttestationSubmissionPqDas],
+        fork_name: ForkName,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V2)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("attestations");
+
+        self.post_with_timeout_and_consensus_header(
+            path,
+            &attestations,
+            self.timeouts.attestation,
+            fork_name,
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    /// `POST v2/beacon/pool/attestations` (SSZ) with dual-signature `pq_das` submissions.
+    pub async fn post_beacon_pool_attestations_pq_das_ssz(
+        &self,
+        attestations: &[SingleAttestationSubmissionPqDas],
+        fork_name: ForkName,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V2)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("attestations");
+
+        let ssz_body = attestations.to_vec().as_ssz_bytes();
+
+        self.post_generic_with_consensus_version_and_ssz_body(
+            path,
+            ssz_body,
+            Some(self.timeouts.attestation),
+            fork_name,
+        )
+        .await?;
+
+        Ok(())
+    }
+
     /// `GET v1/beacon/pool/attestations?slot,committee_index`
     pub async fn get_beacon_pool_attestations_v1<E: EthSpec>(
         &self,
@@ -2362,6 +2422,48 @@ impl BeaconNodeHttpClient {
             .push("payload_attestations");
 
         let ssz_body: Vec<u8> = messages.iter().flat_map(|m| m.as_ssz_bytes()).collect();
+
+        self.post_generic_with_consensus_version_and_ssz_body(path, ssz_body, None, fork_name)
+            .await?;
+
+        Ok(())
+    }
+
+    /// `POST beacon/pool/payload_attestations` (JSON) with `pq_das` payload attestation messages.
+    pub async fn post_beacon_pool_payload_attestations_pq_das(
+        &self,
+        messages: &[PayloadAttestationMessagePqDas],
+        fork_name: ForkName,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("payload_attestations");
+
+        self.post_generic_with_consensus_version(path, &messages, None, fork_name)
+            .await?;
+
+        Ok(())
+    }
+
+    /// `POST beacon/pool/payload_attestations` (SSZ) with `pq_das` payload attestation messages.
+    pub async fn post_beacon_pool_payload_attestations_pq_das_ssz(
+        &self,
+        messages: &[PayloadAttestationMessagePqDas],
+        fork_name: ForkName,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("payload_attestations");
+
+        let ssz_body = messages.to_vec().as_ssz_bytes();
 
         self.post_generic_with_consensus_version_and_ssz_body(path, ssz_body, None, fork_name)
             .await?;

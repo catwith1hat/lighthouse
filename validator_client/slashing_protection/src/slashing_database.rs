@@ -183,6 +183,26 @@ impl SlashingDatabase {
             )",
             params![],
         )?;
+        // Per-`att_epoch` attestation history for `pq_das` 3-clause slashing protection
+        // (same-epoch equivocation, multi-epoch FFG round double vote, and FFG surround votes).
+        txn.execute(
+            "CREATE TABLE IF NOT EXISTS signed_pq_das_attestations (
+                validator_id INTEGER NOT NULL REFERENCES validators(id),
+                att_epoch INTEGER NOT NULL,
+                source_epoch INTEGER NOT NULL,
+                source_root BLOB NOT NULL CHECK(length(source_root) = 32),
+                target_epoch INTEGER NOT NULL,
+                target_root BLOB NOT NULL CHECK(length(target_root) = 32),
+                signing_root BLOB NOT NULL CHECK(length(signing_root) = 32),
+                PRIMARY KEY (validator_id, att_epoch)
+            )",
+            params![],
+        )?;
+        txn.execute(
+            "CREATE INDEX IF NOT EXISTS signed_pq_das_attestations_target
+             ON signed_pq_das_attestations (validator_id, target_epoch)",
+            params![],
+        )?;
 
         Ok(())
     }
@@ -916,6 +936,283 @@ impl SlashingDatabase {
         Ok(safe)
     }
 
+    /// 3-clause `pq_das` attestation slashing protection check and insert within an existing
+    /// SQLite transaction.
+    ///
+    /// Enforces:
+    /// 1. Same-epoch equivocation (`att_epoch` already signed with a different `signing_root`).
+    /// 2. FFG double vote (same `target.epoch` with different `(source, target.root)` across
+    ///    multi-epoch FFG rounds, or conflicting legacy `signed_attestations` row when no
+    ///    matching `pq_das` round row exists yet).
+    /// 3. FFG surround / surrounded votes across both `signed_pq_das_attestations` and legacy
+    ///    `signed_attestations`.
+    pub fn check_and_insert_pq_das_attestation_txn(
+        &self,
+        txn: &Transaction,
+        validator_pubkey: &PublicKeyBytes,
+        att_epoch: Epoch,
+        source: types::Checkpoint,
+        target: types::Checkpoint,
+        signing_root: SigningRoot,
+    ) -> Result<Safe, NotSafe> {
+        if source.epoch > target.epoch || target.epoch > att_epoch {
+            return Err(NotSafe::InvalidAttestation(
+                InvalidAttestation::SourceExceedsTarget,
+            ));
+        }
+
+        let validator_id = self.get_validator_id_in_txn(txn, validator_pubkey)?;
+
+        // Clause 1: same-epoch equivocation.
+        let same_att_epoch: Option<SignedAttestation> = txn
+            .prepare(
+                "SELECT source_epoch, target_epoch, signing_root
+                 FROM signed_pq_das_attestations
+                 WHERE validator_id = ?1 AND att_epoch = ?2",
+            )?
+            .query_row(
+                params![validator_id, att_epoch],
+                SignedAttestation::from_row,
+            )
+            .optional()?;
+        if let Some(existing) = same_att_epoch {
+            if existing.signing_root == signing_root {
+                return Ok(Safe::SameData);
+            }
+            return Err(NotSafe::InvalidAttestation(InvalidAttestation::DoubleVote(
+                existing,
+            )));
+        }
+
+        // Clause 2: FFG double vote within `signed_pq_das_attestations`.
+        let conflicting_round: Option<SignedAttestation> = txn
+            .prepare(
+                "SELECT source_epoch, target_epoch, signing_root
+                 FROM signed_pq_das_attestations
+                 WHERE validator_id = ?1
+                   AND target_epoch = ?2
+                   AND (source_epoch != ?3 OR source_root != ?4 OR target_root != ?5)
+                 LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    validator_id,
+                    target.epoch,
+                    source.epoch,
+                    source.root.as_slice(),
+                    target.root.as_slice(),
+                ],
+                SignedAttestation::from_row,
+            )
+            .optional()?;
+        if let Some(existing) = conflicting_round {
+            return Err(NotSafe::InvalidAttestation(InvalidAttestation::DoubleVote(
+                existing,
+            )));
+        }
+
+        let same_round_recorded: bool = txn
+            .prepare(
+                "SELECT 1
+                 FROM signed_pq_das_attestations
+                 WHERE validator_id = ?1
+                   AND target_epoch = ?2
+                   AND source_epoch = ?3
+                   AND source_root = ?4
+                   AND target_root = ?5
+                 LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    validator_id,
+                    target.epoch,
+                    source.epoch,
+                    source.root.as_slice(),
+                    target.root.as_slice(),
+                ],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+
+        // Cross-check legacy `signed_attestations` at the same target epoch when this round has
+        // not yet been recorded in `signed_pq_das_attestations`.
+        let legacy_same_target = txn
+            .prepare(
+                "SELECT source_epoch, target_epoch, signing_root
+                 FROM signed_attestations
+                 WHERE validator_id = ?1 AND target_epoch = ?2",
+            )?
+            .query_row(
+                params![validator_id, target.epoch],
+                SignedAttestation::from_row,
+            )
+            .optional()?;
+        if let Some(existing) = &legacy_same_target
+            && !same_round_recorded
+            && existing.signing_root != signing_root
+        {
+            return Err(NotSafe::InvalidAttestation(InvalidAttestation::DoubleVote(
+                existing.clone(),
+            )));
+        }
+
+        // Clause 3: FFG surround and surrounded votes across both tables.
+        let pq_surrounding = txn
+            .prepare(
+                "SELECT source_epoch, target_epoch, signing_root
+                 FROM signed_pq_das_attestations
+                 WHERE validator_id = ?1 AND source_epoch < ?2 AND target_epoch > ?3
+                 ORDER BY target_epoch DESC
+                 LIMIT 1",
+            )?
+            .query_row(
+                params![validator_id, source.epoch, target.epoch],
+                SignedAttestation::from_row,
+            )
+            .optional()?;
+        if let Some(prev) = pq_surrounding {
+            return Err(NotSafe::InvalidAttestation(
+                InvalidAttestation::PrevSurroundsNew { prev },
+            ));
+        }
+        let legacy_surrounding = txn
+            .prepare(
+                "SELECT source_epoch, target_epoch, signing_root
+                 FROM signed_attestations
+                 WHERE validator_id = ?1 AND source_epoch < ?2 AND target_epoch > ?3
+                 ORDER BY target_epoch DESC
+                 LIMIT 1",
+            )?
+            .query_row(
+                params![validator_id, source.epoch, target.epoch],
+                SignedAttestation::from_row,
+            )
+            .optional()?;
+        if let Some(prev) = legacy_surrounding {
+            return Err(NotSafe::InvalidAttestation(
+                InvalidAttestation::PrevSurroundsNew { prev },
+            ));
+        }
+
+        let pq_surrounded = txn
+            .prepare(
+                "SELECT source_epoch, target_epoch, signing_root
+                 FROM signed_pq_das_attestations
+                 WHERE validator_id = ?1 AND source_epoch > ?2 AND target_epoch < ?3
+                 ORDER BY target_epoch DESC
+                 LIMIT 1",
+            )?
+            .query_row(
+                params![validator_id, source.epoch, target.epoch],
+                SignedAttestation::from_row,
+            )
+            .optional()?;
+        if let Some(prev) = pq_surrounded {
+            return Err(NotSafe::InvalidAttestation(
+                InvalidAttestation::NewSurroundsPrev { prev },
+            ));
+        }
+        let legacy_surrounded = txn
+            .prepare(
+                "SELECT source_epoch, target_epoch, signing_root
+                 FROM signed_attestations
+                 WHERE validator_id = ?1 AND source_epoch > ?2 AND target_epoch < ?3
+                 ORDER BY target_epoch DESC
+                 LIMIT 1",
+            )?
+            .query_row(
+                params![validator_id, source.epoch, target.epoch],
+                SignedAttestation::from_row,
+            )
+            .optional()?;
+        if let Some(prev) = legacy_surrounded {
+            return Err(NotSafe::InvalidAttestation(
+                InvalidAttestation::NewSurroundsPrev { prev },
+            ));
+        }
+
+        // Lower bounds from `signed_attestations`. Allow re-voting at `min_target` when the same
+        // multi-epoch FFG round is already recorded in `signed_pq_das_attestations`.
+        let min_source: Option<Epoch> = txn
+            .prepare("SELECT MIN(source_epoch) FROM signed_attestations WHERE validator_id = ?1")?
+            .query_row(params![validator_id], |row| row.get(0))?;
+        if let Some(min_source) = min_source
+            && source.epoch < min_source
+        {
+            return Err(NotSafe::InvalidAttestation(
+                InvalidAttestation::SourceLessThanLowerBound {
+                    source_epoch: source.epoch,
+                    bound_epoch: min_source,
+                },
+            ));
+        }
+        let min_target: Option<Epoch> = txn
+            .prepare("SELECT MIN(target_epoch) FROM signed_attestations WHERE validator_id = ?1")?
+            .query_row(params![validator_id], |row| row.get(0))?;
+        if let Some(min_target) = min_target
+            && (target.epoch < min_target || (target.epoch == min_target && !same_round_recorded))
+        {
+            return Err(NotSafe::InvalidAttestation(
+                InvalidAttestation::TargetLessThanOrEqLowerBound {
+                    target_epoch: target.epoch,
+                    bound_epoch: min_target,
+                },
+            ));
+        }
+
+        txn.execute(
+            "INSERT INTO signed_pq_das_attestations
+             (validator_id, att_epoch, source_epoch, source_root, target_epoch, target_root, signing_root)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                validator_id,
+                att_epoch,
+                source.epoch,
+                source.root.as_slice(),
+                target.epoch,
+                target.root.as_slice(),
+                signing_root.to_hash256_raw().as_slice(),
+            ],
+        )?;
+
+        if !same_round_recorded && legacy_same_target.is_none() {
+            txn.execute(
+                "INSERT INTO signed_attestations (validator_id, source_epoch, target_epoch, signing_root)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    validator_id,
+                    source.epoch,
+                    target.epoch,
+                    signing_root.to_hash256_raw().as_slice()
+                ],
+            )?;
+        }
+
+        Ok(Safe::Valid)
+    }
+
+    /// Transactional wrapper for `check_and_insert_pq_das_attestation_txn`.
+    pub fn check_and_insert_pq_das_attestation(
+        &self,
+        validator_pubkey: &PublicKeyBytes,
+        att_epoch: Epoch,
+        source: types::Checkpoint,
+        target: types::Checkpoint,
+        signing_root: SigningRoot,
+    ) -> Result<Safe, NotSafe> {
+        self.with_transaction(|txn| {
+            self.check_and_insert_pq_das_attestation_txn(
+                txn,
+                validator_pubkey,
+                att_epoch,
+                source,
+                target,
+                signing_root,
+            )
+        })
+    }
+
     /// Check whether an attestation would be safe to sign if we were to sign it now.
     ///
     /// The database is not modified, and therefore multiple threads reading the database might get
@@ -1258,6 +1555,16 @@ impl SlashingDatabase {
                 target_epoch < ?2 AND
                 target_epoch < (SELECT MAX(target_epoch)
                                 FROM signed_attestations
+                                WHERE validator_id = ?1)",
+            params![validator_id, new_min_target],
+        )?;
+        txn.execute(
+            "DELETE FROM signed_pq_das_attestations
+             WHERE
+                validator_id = ?1 AND
+                target_epoch < ?2 AND
+                target_epoch < (SELECT MAX(target_epoch)
+                                FROM signed_pq_das_attestations
                                 WHERE validator_id = ?1)",
             params![validator_id, new_min_target],
         )?;

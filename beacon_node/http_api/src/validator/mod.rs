@@ -5,7 +5,7 @@ use crate::task_spawner::{Priority, TaskSpawner};
 use crate::utils::{
     AnyVersionFilter, ChainFilter, EthV1Filter, NetworkTxFilter, NotWhileSyncingFilter,
     ResponseFilter, TaskSpawnerFilter, ValidatorSubscriptionTxFilter, publish_network_message,
-    reject_if_removed_in_izar, reject_if_removed_in_izar_now,
+    reject_if_removed_in_pq_fork, reject_if_removed_in_pq_fork_now,
 };
 use crate::version::{V1, V2, V3, add_ssz_content_type_header, unsupported_version_rejection};
 use crate::{StateId, attester_duties, proposer_duties, ptc_duties, sync_committees};
@@ -76,7 +76,7 @@ pub fn get_validator_sync_committee_contribution<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
                     not_synced_filter?;
-                    reject_if_removed_in_izar(
+                    reject_if_removed_in_pq_fork(
                         &chain,
                         sync_committee_data.slot,
                         "sync committee contributions",
@@ -130,7 +130,7 @@ pub fn post_validator_duties_sync<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
                     not_synced_filter?;
-                    reject_if_removed_in_izar(
+                    reject_if_removed_in_pq_fork(
                         &chain,
                         epoch.start_slot(T::EthSpec::slots_per_epoch()),
                         "sync committee duties",
@@ -239,7 +239,7 @@ pub fn get_validator_aggregate_attestation<T: BeaconChainTypes>(
              accept_header: Option<Accept>| {
                 task_spawner.blocking_response_task(Priority::P0, move || {
                     not_synced_filter?;
-                    reject_if_removed_in_izar(&chain, query.slot, "aggregate attestations")?;
+                    reject_if_removed_in_pq_fork(&chain, query.slot, "aggregate attestations")?;
                     crate::aggregate_attestation::get_aggregate_attestation(
                         query.slot,
                         &query.attestation_data_root,
@@ -677,7 +677,7 @@ pub fn post_validator_sync_committee_subscriptions<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>,
             | {
                 task_spawner.blocking_json_task(Priority::P0, move || {
-                    reject_if_removed_in_izar_now(&chain, "sync committee subnets")?;
+                    reject_if_removed_in_pq_fork_now(&chain, "sync committee subnets")?;
                     for subscription in subscriptions {
                         chain
                             .validator_monitor
@@ -1235,7 +1235,7 @@ pub fn post_validator_contribution_and_proofs<T: BeaconChainTypes>(
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
                     not_synced_filter?;
-                    reject_if_removed_in_izar_now(&chain, "sync committee contributions")?;
+                    reject_if_removed_in_pq_fork_now(&chain, "sync committee contributions")?;
                     sync_committees::process_signed_contribution_and_proofs(
                         contributions,
                         network_tx,
@@ -1281,7 +1281,7 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
                     not_synced_filter?;
-                    reject_if_removed_in_izar_now(&chain, "aggregate attestations")?;
+                    reject_if_removed_in_pq_fork_now(&chain, "aggregate attestations")?;
                     let fork_name = match consensus_version {
                         Some(fork_name) => fork_name,
                         None => chain
@@ -1465,7 +1465,12 @@ pub fn post_validator_proposer_preferences<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_response_task(Priority::P0, move || {
-                    let preferences = if fork_name.izar_enabled() {
+                    let preferences = if fork_name.pq_das_enabled() {
+                        serde_json::from_value::<Vec<types::SignedProposerPreferencesPqDas>>(
+                            preferences,
+                        )
+                        .map(Preference::pq_das)
+                    } else if fork_name.izar_enabled() {
                         serde_json::from_value::<Vec<types::SignedProposerPreferencesIzar>>(
                             preferences,
                         )
@@ -1510,7 +1515,10 @@ pub fn post_validator_proposer_preferences_ssz<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_response_task(Priority::P0, move || {
-                    let preferences = if fork_name.izar_enabled() {
+                    let preferences = if fork_name.pq_das_enabled() {
+                        Vec::<types::SignedProposerPreferencesPqDas>::from_ssz_bytes(&body_bytes)
+                            .map(Preference::pq_das)
+                    } else if fork_name.izar_enabled() {
                         Vec::<types::SignedProposerPreferencesIzar>::from_ssz_bytes(&body_bytes)
                             .map(Preference::izar)
                     } else {
@@ -1533,6 +1541,7 @@ pub fn post_validator_proposer_preferences_ssz<T: BeaconChainTypes>(
 enum Preference {
     Bls(Arc<SignedProposerPreferences>),
     Izar(Arc<types::SignedProposerPreferencesIzar>),
+    PqDas(Arc<types::SignedProposerPreferencesPqDas>),
 }
 
 impl Preference {
@@ -1542,6 +1551,10 @@ impl Preference {
 
     fn izar(values: Vec<types::SignedProposerPreferencesIzar>) -> Vec<Self> {
         values.into_iter().map(Arc::new).map(Self::Izar).collect()
+    }
+
+    fn pq_das(values: Vec<types::SignedProposerPreferencesPqDas>) -> Vec<Self> {
+        values.into_iter().map(Arc::new).map(Self::PqDas).collect()
     }
 }
 
@@ -1572,6 +1585,13 @@ fn publish_proposer_preferences<T: BeaconChainTypes>(
                     .map(|()| PubsubMessage::ProposerPreferencesIzar(signed));
                 (message, result)
             }
+            Preference::PqDas(signed) => {
+                let message = signed.message.clone();
+                let result = chain
+                    .verify_proposer_preferences_pq_das_for_gossip(signed.clone())
+                    .map(|()| PubsubMessage::ProposerPreferencesPqDas(signed));
+                (message, result)
+            }
         };
         let validator_index = message.validator_index;
         let proposal_slot = message.proposal_slot;
@@ -1587,11 +1607,12 @@ fn publish_proposer_preferences<T: BeaconChainTypes>(
             Err(ProposerPreferencesError::AlreadySeen { .. }) => {
                 num_already_known += 1;
                 let cache = &chain.gossip_verified_proposer_preferences_cache;
-                let seen = if chain
-                    .spec
-                    .fork_name_at_slot::<T::EthSpec>(proposal_slot)
-                    .izar_enabled()
-                {
+                let fork = chain.spec.fork_name_at_slot::<T::EthSpec>(proposal_slot);
+                let seen = if fork.pq_das_enabled() {
+                    cache
+                        .get_pq_das(proposal_slot, dependent_root)
+                        .map(|p| p.message.clone())
+                } else if fork.izar_enabled() {
                     cache
                         .get_izar(proposal_slot, dependent_root)
                         .map(|p| p.message.clone())

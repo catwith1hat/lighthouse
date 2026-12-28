@@ -1,7 +1,8 @@
 use crate::attestation_verification::{
     Error as AttestationError, VerifiedAggregatedAttestation, VerifiedAttestation,
-    VerifiedSingleAttestationIzar, VerifiedUnaggregatedAttestation,
-    batch_verify_aggregated_attestations, batch_verify_unaggregated_attestations,
+    VerifiedSingleAttestationIzar, VerifiedSingleAttestationPqDas,
+    VerifiedUnaggregatedAttestation, batch_verify_aggregated_attestations,
+    batch_verify_unaggregated_attestations,
 };
 use crate::attestation_weight;
 use crate::beacon_block_streamer::{BeaconBlockStreamer, CheckCaches};
@@ -69,7 +70,7 @@ use crate::observed_slashable::ObservedSlashable;
 use crate::partial_data_column_assembler::PartialMergeResult;
 use crate::payload_attestation_verification::{
     Error as PayloadAttestationError, VerifiedPayloadAttestationMessage,
-    VerifiedPayloadAttestationMessageIzar,
+    VerifiedPayloadAttestationMessageIzar, VerifiedPayloadAttestationMessagePqDas,
 };
 use crate::payload_bid_verification::payload_bid_cache::GossipVerifiedPayloadBidCache;
 #[cfg(not(test))]
@@ -87,7 +88,7 @@ use crate::persisted_fork_choice::PersistedForkChoice;
 use crate::pre_finalization_cache::PreFinalizationBlockCache;
 use crate::proposer_preferences_verification::proposer_preference_cache::GossipVerifiedProposerPreferenceCache;
 use crate::shuffling_cache::{CachedPTCs, CachedShuffling, ShufflingCache, with_cached_shuffling};
-use crate::single_attestation_pool::SingleAttestationPool;
+use crate::single_attestation_pool::{SingleAttestationPool, SingleAttestationPoolPqDas};
 use crate::sync_committee_verification::{
     Error as SyncCommitteeError, VerifiedSyncCommitteeMessage, VerifiedSyncContribution,
 };
@@ -426,6 +427,8 @@ pub struct BeaconChain<T: BeaconChainTypes> {
     /// The verified single attestations of the Izar fork, which are not aggregated. A proposer
     /// builds the attestations of its block from this pool.
     pub single_attestation_pool: RwLock<SingleAttestationPool>,
+    /// The verified single attestations of the `pq_das` fork, which are not aggregated.
+    pub single_attestation_pool_pq_das: RwLock<SingleAttestationPoolPqDas>,
     /// A pool of `SyncCommitteeContribution` dedicated to the "naive aggregation strategy" defined in the eth2
     /// specs.
     ///
@@ -2103,7 +2106,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         let beacon_block_root;
         let beacon_state_root;
-        let target;
+        let mut target;
         let is_same_slot_attestation;
         let current_epoch_attesting_info: Option<(Checkpoint, usize)>;
         let head_timer = metrics::start_timer(&metrics::ATTESTATION_PRODUCTION_HEAD_SCRAPE_SECONDS);
@@ -2161,17 +2164,21 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 is_same_slot_attestation = prior_slot_root != Some(&beacon_block_root);
             };
 
-            let target_slot = request_epoch.start_slot(T::EthSpec::slots_per_epoch());
-            let target_root = if head_state.slot() <= target_slot {
-                // If the state is earlier than the target slot then the target *must* be the head
-                // block root.
-                beacon_block_root
+            target = if head_state.fork_name_unchecked().pq_das_enabled() {
+                pq_das_target_checkpoint(head_state, request_epoch, beacon_block_root)?
             } else {
-                *head_state.get_block_root(target_slot)?
-            };
-            target = Checkpoint {
-                epoch: request_epoch,
-                root: target_root,
+                let target_slot = request_epoch.start_slot(T::EthSpec::slots_per_epoch());
+                let target_root = if head_state.slot() <= target_slot {
+                    // If the state is earlier than the target slot then the target *must* be the head
+                    // block root.
+                    beacon_block_root
+                } else {
+                    *head_state.get_block_root(target_slot)?
+                };
+                Checkpoint {
+                    epoch: request_epoch,
+                    root: target_root,
+                }
             };
 
             current_epoch_attesting_info = if head_state.current_epoch() == request_epoch {
@@ -2222,6 +2229,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     .map_err(Error::StateAdvanceError)?;
 
                     state.build_committee_cache(RelativeEpoch::Current, &self.spec)?;
+                }
+
+                if state.fork_name_unchecked().pq_das_enabled() {
+                    target = pq_das_target_checkpoint(&state, request_epoch, beacon_block_root)?;
                 }
 
                 (
@@ -2412,6 +2423,80 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         );
     }
 
+    /// Resolves the single consensus-active `SingleAttestationPqDas` from a dual-signature
+    /// `SingleAttestationSubmissionPqDas` using `is_pq_validator(state.validators[idx], att_epoch)`
+    /// against the current head state. The non-selected signature is ignored.
+    pub fn select_single_attestation_pq_das(
+        &self,
+        submission: &types::SingleAttestationSubmissionPqDas,
+    ) -> Result<types::SingleAttestationPqDas, AttestationError> {
+        submission
+            .validate_syntactic()
+            .map_err(AttestationError::Submission)?;
+        let att_epoch = submission.data.slot.epoch(T::EthSpec::slots_per_epoch());
+        let head = self.canonical_head.cached_head();
+        let validator = head
+            .snapshot
+            .beacon_state
+            .validators()
+            .get(submission.attester_index as usize)
+            .ok_or(AttestationError::ValidatorIndexTooHigh(
+                submission.attester_index as usize,
+            ))?;
+        let is_pq = validator.is_pq_validator(att_epoch);
+        submission
+            .select_for_validator(is_pq)
+            .map_err(AttestationError::Submission)
+    }
+
+    /// Verifies a `SingleAttestationPqDas` against `pq_das` gossip rules and emits the
+    /// `single_attestation` SSE event on success.
+    pub fn verify_single_attestation_pq_das_for_gossip(
+        &self,
+        single_attestation: &types::SingleAttestationPqDas,
+        subnet_id: Option<SubnetId>,
+    ) -> Result<VerifiedSingleAttestationPqDas<T>, AttestationError> {
+        metrics::inc_counter(&metrics::UNAGGREGATED_ATTESTATION_PROCESSING_REQUESTS);
+        let _timer =
+            metrics::start_timer(&metrics::UNAGGREGATED_ATTESTATION_GOSSIP_VERIFICATION_TIMES);
+
+        VerifiedSingleAttestationPqDas::verify(single_attestation, subnet_id, self).inspect(|v| {
+            if let Some(event_handler) = self.event_handler.as_ref()
+                && event_handler.has_single_attestation_subscribers()
+            {
+                event_handler.register(EventKind::SingleAttestationPqDas(Box::new(
+                    v.single_attestation().clone(),
+                )));
+            }
+            metrics::inc_counter(&metrics::UNAGGREGATED_ATTESTATION_PROCESSING_SUCCESSES);
+        })
+    }
+
+    /// Adds a verified `SingleAttestationPqDas` to the `pq_das` single attestation pool.
+    pub fn add_to_single_attestation_pool_pq_das(
+        &self,
+        verified: &VerifiedSingleAttestationPqDas<T>,
+    ) {
+        let _timer = metrics::start_timer(&metrics::ATTESTATION_PROCESSING_APPLY_TO_AGG_POOL);
+
+        let single_attestation = verified.single_attestation();
+        let outcome = self
+            .single_attestation_pool_pq_das
+            .write()
+            .insert::<T::EthSpec>(
+                single_attestation,
+                verified.signing_root(),
+                verified.is_pq(),
+            );
+        trace!(
+            ?outcome,
+            attester_index = single_attestation.attester_index,
+            slot = single_attestation.data.slot.as_u64(),
+            is_pq = verified.is_pq(),
+            "Stored pq_das single attestation"
+        );
+    }
+
     /// Performs the same validation as `Self::verify_aggregated_attestation_for_gossip`, but for
     /// multiple attestations using batch BLS verification. Batch verification can provide
     /// significant CPU-time savings compared to individual verification.
@@ -2592,6 +2677,35 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     pub fn apply_payload_attestation_message_izar_to_fork_choice(
         self: &Arc<Self>,
         verified: &VerifiedPayloadAttestationMessageIzar<T>,
+    ) -> Result<(), Error> {
+        let message = verified.payload_attestation_message();
+        self.apply_payload_votes_to_fork_choice(
+            &message.data,
+            &[message.validator_index],
+            verified.ptc(),
+        )
+    }
+
+    /// Accepts a `PayloadAttestationMessagePqDas` from the network and verifies it.
+    pub fn verify_payload_attestation_message_pq_das_for_gossip(
+        &self,
+        payload_attestation_message: types::PayloadAttestationMessagePqDas,
+    ) -> Result<VerifiedPayloadAttestationMessagePqDas<T>, PayloadAttestationError> {
+        metrics::inc_counter(&metrics::PAYLOAD_ATTESTATION_PROCESSING_REQUESTS);
+        let _timer = metrics::start_timer(&metrics::PAYLOAD_ATTESTATION_GOSSIP_VERIFICATION_TIMES);
+
+        let ctx = self.payload_attestation_gossip_context();
+        VerifiedPayloadAttestationMessagePqDas::new(payload_attestation_message, &ctx).inspect(
+            |_| {
+                metrics::inc_counter(&metrics::PAYLOAD_ATTESTATION_PROCESSING_SUCCESSES);
+            },
+        )
+    }
+
+    /// Applies a verified `pq_das` payload timeliness vote to fork choice.
+    pub fn apply_payload_attestation_message_pq_das_to_fork_choice(
+        self: &Arc<Self>,
+        verified: &VerifiedPayloadAttestationMessagePqDas<T>,
     ) -> Result<(), Error> {
         let message = verified.payload_attestation_message();
         self.apply_payload_votes_to_fork_choice(
@@ -7803,6 +7917,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             self.single_attestation_pool
                 .write()
                 .prune::<T::EthSpec>(slot);
+            self.single_attestation_pool_pq_das
+                .write()
+                .prune::<T::EthSpec>(slot);
             self.block_times_cache.write().prune(slot);
             self.envelope_times_cache.write().prune(slot);
             self.gossip_verified_payload_bid_cache.prune(slot);
@@ -8729,6 +8846,40 @@ impl ChainSegmentResult {
             ChainSegmentResult::Successful { .. } => Ok(()),
         }
     }
+}
+
+/// Compute the Casper FFG round target checkpoint for a `pq_das` attestation at `request_epoch`.
+pub(crate) fn pq_das_target_checkpoint<E: EthSpec>(
+    state: &BeaconState<E>,
+    request_epoch: Epoch,
+    beacon_block_root: Hash256,
+) -> Result<Checkpoint, BeaconStateError> {
+    let BeaconState::PqDas(pq_state) = state else {
+        return Err(BeaconStateError::IncorrectStateVariant);
+    };
+    let target_epoch = if request_epoch >= pq_state.current_round_start_epoch {
+        pq_state.current_round_start_epoch
+    } else {
+        pq_state.previous_round_start_epoch
+    };
+    let target_slot = target_epoch.start_slot(E::slots_per_epoch());
+    let target_root = if state.slot() <= target_slot {
+        beacon_block_root
+    } else if target_epoch == pq_state.current_round_start_epoch
+        && pq_state.current_round_target_root != Hash256::ZERO
+    {
+        pq_state.current_round_target_root
+    } else if target_epoch == pq_state.previous_round_start_epoch
+        && pq_state.previous_round_target_root != Hash256::ZERO
+    {
+        pq_state.previous_round_target_root
+    } else {
+        *state.get_block_root(target_slot)?
+    };
+    Ok(Checkpoint {
+        epoch: target_epoch,
+        root: target_root,
+    })
 }
 
 #[cfg(test)]

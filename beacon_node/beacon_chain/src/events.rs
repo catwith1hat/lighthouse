@@ -109,7 +109,7 @@ impl<E: EthSpec> ServerSentEventHandler<E> {
                 .attestation_tx
                 .send(kind)
                 .map(|count| log_count("attestation", count)),
-            EventKind::SingleAttestation(_) => self
+            EventKind::SingleAttestation(_) | EventKind::SingleAttestationPqDas(_) => self
                 .single_attestation_tx
                 .send(kind)
                 .map(|count| log_count("single_attestation", count)),

@@ -10,6 +10,8 @@ use types::{Hash256, SignedProposerPreferences, Slot};
 pub struct GossipVerifiedProposerPreferenceCache {
     /// Izar gossip is retained for bid validation only. Local production has no builder dependency.
     izar: RwLock<BTreeMap<(Slot, Hash256), Arc<types::SignedProposerPreferencesIzar>>>,
+    /// Verified `pq_das` proposer preferences.
+    pq_das: RwLock<BTreeMap<(Slot, Hash256), Arc<types::SignedProposerPreferencesPqDas>>>,
     /// Mapping of `(proposal_slot, dependent_root)` to `GossipVerifiedProposerPreferences`
     preferences: RwLock<BTreeMap<(Slot, Hash256), GossipVerifiedProposerPreferences>>,
     /// Mapping of `proposal_slot` to `(dependent_root, validator_index)`
@@ -20,6 +22,7 @@ impl Default for GossipVerifiedProposerPreferenceCache {
     fn default() -> Self {
         Self {
             izar: Default::default(),
+            pq_das: Default::default(),
             preferences: RwLock::new(BTreeMap::new()),
             seen: RwLock::new(BTreeMap::new()),
         }
@@ -118,8 +121,47 @@ impl GossipVerifiedProposerPreferenceCache {
         }
     }
 
+    pub fn get_filtered_pq_das(
+        &self,
+        slot: Option<Slot>,
+        dependent_root: Option<Hash256>,
+    ) -> Vec<types::SignedProposerPreferencesPqDas> {
+        self.pq_das
+            .read()
+            .iter()
+            .filter(|((s, r), _)| {
+                slot.is_none_or(|slot| slot == *s) && dependent_root.is_none_or(|root| root == *r)
+            })
+            .map(|(_, item)| item.as_ref().clone())
+            .collect()
+    }
+
+    pub fn get_pq_das(
+        &self,
+        slot: Slot,
+        root: Hash256,
+    ) -> Option<Arc<types::SignedProposerPreferencesPqDas>> {
+        self.pq_das.read().get(&(slot, root)).cloned()
+    }
+
+    pub(super) fn insert_pq_das(
+        &self,
+        signed: Arc<types::SignedProposerPreferencesPqDas>,
+    ) -> bool {
+        let key = (signed.message.proposal_slot, signed.message.dependent_root);
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.pq_das.write().entry(key) {
+            entry.insert(signed);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn prune(&self, current_slot: Slot) {
         self.izar
+            .write()
+            .retain(|&(slot, _), _| slot >= current_slot);
+        self.pq_das
             .write()
             .retain(|&(slot, _), _| slot >= current_slot);
         self.preferences

@@ -46,12 +46,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use tracing::{debug, error, warn};
-use types::{SingleAttestation, SingleAttestationIzar, Slot};
+use types::{
+    SingleAttestation, SingleAttestationIzar, SingleAttestationSubmissionPqDas, Slot,
+};
 
 // Error variants are only used in `Debug` and considered `dead_code` by the compiler.
 #[derive(Debug)]
 pub enum Error {
     Validation(AttestationError),
+    InvalidSubmission(String),
     Publication,
     ForkChoice(#[allow(dead_code)] Box<BeaconChainError>),
     AggregationPool(#[allow(dead_code)] AttestationError),
@@ -156,6 +159,62 @@ impl PublishableAttestation for SingleAttestationIzar {
     }
 }
 
+impl PublishableAttestation for SingleAttestationSubmissionPqDas {
+    fn slot(&self) -> Slot {
+        self.data.slot
+    }
+
+    fn committee_index(&self) -> u64 {
+        self.committee_index
+    }
+
+    /// Selects the single consensus-active signature from head state, verifies only that
+    /// canonical `SingleAttestationPqDas`, publishes ONLY it on P2P, emits `single_attestation`
+    /// SSE, applies it to fork choice, and stores it in `single_attestation_pool_pq_das`.
+    fn verify_and_publish<T: BeaconChainTypes>(
+        &self,
+        chain: &Arc<BeaconChain<T>>,
+        seen_timestamp: Duration,
+        network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
+    ) -> Result<(), Error> {
+        let canonical = chain
+            .select_single_attestation_pq_das(self)
+            .map_err(Error::Validation)?;
+        let verified_attestation = chain
+            .verify_single_attestation_pq_das_for_gossip(&canonical, None)
+            .map_err(Error::Validation)?;
+
+        crate::utils::publish_pubsub_message(
+            network_tx,
+            PubsubMessage::AttestationPqDas(Box::new((
+                verified_attestation.subnet_id(),
+                canonical,
+            ))),
+        )
+        .map_err(|_| Error::Publication)?;
+
+        chain
+            .validator_monitor
+            .read()
+            .register_api_unaggregated_attestation(
+                seen_timestamp,
+                verified_attestation.indexed_attestation(),
+                &chain.slot_clock,
+            );
+
+        let fc_result = chain.apply_attestation_to_fork_choice(&verified_attestation);
+        chain.add_to_single_attestation_pool_pq_das(&verified_attestation);
+
+        fc_result.map_err(|e| {
+            warn!(
+                err = ?e,
+                "Attestation invalid for fork choice"
+            );
+            Error::ForkChoice(Box::new(e))
+        })
+    }
+}
+
 fn verify_and_publish_attestation<T: BeaconChainTypes>(
     chain: &Arc<BeaconChain<T>>,
     attestation: &SingleAttestation,
@@ -217,11 +276,34 @@ pub async fn publish_attestations<T: BeaconChainTypes, A: PublishableAttestation
     network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>,
     allow_reprocess: bool,
 ) -> Result<(), warp::Rejection> {
+    publish_attestations_with_results(
+        task_spawner,
+        chain,
+        attestations.into_iter().map(Ok).collect(),
+        network_tx,
+        allow_reprocess,
+    )
+    .await
+}
+
+/// Like [`publish_attestations`], but accepts per-item parse/syntactic errors so valid items in a
+/// partially malformed batch are still verified and published while failed items are reported at
+/// their exact request indices in `IndexedErrorMessage`.
+pub async fn publish_attestations_with_results<T: BeaconChainTypes, A: PublishableAttestation>(
+    task_spawner: TaskSpawner<T::EthSpec>,
+    chain: Arc<BeaconChain<T>>,
+    attestations: Vec<Result<A, String>>,
+    network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>,
+    allow_reprocess: bool,
+) -> Result<(), warp::Rejection> {
     // Collect metadata about attestations which we'll use to report failures. We need to
     // move the `attestations` vec into the blocking task, so this small overhead is unavoidable.
     let attestation_metadata = attestations
         .iter()
-        .map(|att| (att.slot(), Some(att.committee_index())))
+        .map(|item| match item {
+            Ok(att) => Some((att.slot(), Some(att.committee_index()))),
+            Err(_) => None,
+        })
         .collect::<Vec<_>>();
 
     // Gossip validate and publish attestations that can be immediately processed.
@@ -231,7 +313,15 @@ pub async fn publish_attestations<T: BeaconChainTypes, A: PublishableAttestation
         .blocking_task(Priority::P0, move || {
             Ok(attestations
                 .into_iter()
-                .map(|attestation| {
+                .map(|item| {
+                    let attestation = match item {
+                        Ok(att) => att,
+                        Err(msg) => {
+                            return PublishAttestationResult::Failure(Error::InvalidSubmission(
+                                msg,
+                            ));
+                        }
+                    };
                     match attestation.verify_and_publish(&chain, seen_timestamp, &network_tx) {
                         Ok(()) => PublishAttestationResult::Success,
                         Err(Error::Validation(AttestationError::UnknownHeadBlock {
@@ -374,7 +464,7 @@ pub async fn publish_attestations<T: BeaconChainTypes, A: PublishableAttestation
             Some(PublishAttestationResult::Success) => {}
             Some(PublishAttestationResult::AlreadyKnown) => num_already_known += 1,
             Some(PublishAttestationResult::Failure(e)) => {
-                if let Some((slot, committee_index)) = attestation_metadata.get(index) {
+                if let Some(Some((slot, committee_index))) = attestation_metadata.get(index) {
                     error!(
                         error = ?e,
                         request_index = index,
@@ -383,6 +473,13 @@ pub async fn publish_attestations<T: BeaconChainTypes, A: PublishableAttestation
                         "Failure verifying attestation for gossip"
                     );
                     failures.push(Failure::new(index, format!("{e:?}")));
+                } else if let Error::InvalidSubmission(msg) = e {
+                    error!(
+                        error = %msg,
+                        request_index = index,
+                        "Invalid attestation submission"
+                    );
+                    failures.push(Failure::new(index, msg.clone()));
                 } else {
                     error!(
                         case = "out of bounds",

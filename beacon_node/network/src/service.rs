@@ -1577,6 +1577,18 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                             seen_timestamp,
                         ),
                 ),
+            // There are no aggregators in pq_das: every attestation is imported.
+            PubsubMessage::AttestationPqDas(subnet_attestation) => self
+                .handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_unaggregated_attestation_pq_das(
+                            message_id,
+                            peer_id,
+                            subnet_attestation.1,
+                            subnet_attestation.0,
+                            seen_timestamp,
+                        ),
+                ),
             PubsubMessage::BeaconBlock(block) => self.handle_beacon_processor_send_result(
                 self.network_beacon_processor.send_gossip_beacon_block(
                     message_id,
@@ -1639,6 +1651,11 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                 .handle_beacon_processor_send_result(
                     self.network_beacon_processor
                         .send_gossip_proposer_preferences_izar(message_id, peer_id, preferences),
+                ),
+            PubsubMessage::ProposerPreferencesPqDas(preferences) => self
+                .handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_gossip_proposer_preferences_pq_das(message_id, peer_id, preferences),
                 ),
             PubsubMessage::AttesterSlashing(attester_slashing) => {
                 debug!(
@@ -1759,6 +1776,17 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                 self.handle_beacon_processor_send_result(
                     self.network_beacon_processor
                         .send_gossip_payload_attestation_izar(
+                            message_id,
+                            peer_id,
+                            payload_attestation_message,
+                        ),
+                )
+            }
+            PubsubMessage::PayloadAttestationPqDas(payload_attestation_message) => {
+                trace!(%peer_id, "Received a payload attestation message");
+                self.handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_gossip_payload_attestation_pq_das(
                             message_id,
                             peer_id,
                             payload_attestation_message,

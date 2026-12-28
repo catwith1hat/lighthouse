@@ -34,6 +34,7 @@
 
 mod batch;
 mod izar;
+mod pq_das;
 
 use crate::{
     BeaconChain, BeaconChainError, BeaconChainTypes, metrics,
@@ -69,6 +70,7 @@ use types::{
 
 pub use batch::{batch_verify_aggregated_attestations, batch_verify_unaggregated_attestations};
 pub use izar::VerifiedSingleAttestationIzar;
+pub use pq_das::VerifiedSingleAttestationPqDas;
 
 /// Returned when an attestation was not successfully verified. It might not have been verified for
 /// two reasons:
@@ -298,6 +300,9 @@ pub enum Error {
         attestation: Hash256,
         expected: Option<Hash256>,
     },
+    /// A `SingleAttestationSubmissionPqDas` failed syntactic checks or lacked the required
+    /// consensus-active signature for the validator's mode at `att_epoch`.
+    Submission(types::SingleAttestationSubmissionError),
     /// There was an error whilst processing the attestation. It is not known if it is valid or invalid.
     ///
     /// ## Peer scoring
@@ -970,12 +975,11 @@ impl<'a, T: BeaconChainTypes> IndexedUnaggregatedAttestation<'a, T> {
         chain: &BeaconChain<T>,
     ) -> Result<(), Error> {
         // From Izar on an attestation carries an XMSS signature, see `VerifiedSingleAttestationIzar`.
-        // One with a BLS signature is signed by nothing the chain accepts.
-        if chain
+        // In `pq_das` it carries a `ConsensusSignature`, see `VerifiedSingleAttestationPqDas`.
+        let fork = chain
             .spec
-            .fork_name_at_slot::<T::EthSpec>(attestation.data.slot)
-            .izar_enabled()
-        {
+            .fork_name_at_slot::<T::EthSpec>(attestation.data.slot);
+        if fork.izar_enabled() || fork.pq_das_enabled() {
             return Err(Error::InvalidSignature);
         }
 
@@ -1329,7 +1333,7 @@ pub(crate) fn verify_unaggregated_attestation_data<T: BeaconChainTypes>(
 /// Case (1) is the exact thing we're trying to detect. However case (2) is a little different, but
 /// it's still fine to reject here because there's no need for us to handle attestations that are
 /// already finalized.
-fn verify_head_block_is_known<T: BeaconChainTypes>(
+pub(super) fn verify_head_block_is_known<T: BeaconChainTypes>(
     chain: &BeaconChain<T>,
     attestation_data: &AttestationData,
     max_skip_slots: Option<u64>,

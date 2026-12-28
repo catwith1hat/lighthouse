@@ -12,7 +12,8 @@
 use std::collections::{BTreeMap, HashMap};
 use tree_hash::TreeHash;
 use types::{
-    AttestationData, EthSpec, Hash256, SingleAttestationIzar, Slot, XmssPublicKey, XmssSignature,
+    AttestationData, ConsensusSignature, EthSpec, Hash256, SingleAttestationIzar,
+    SingleAttestationPqDas, Slot, XmssPublicKey, XmssSignature,
 };
 
 /// The signature of one attester for an `AttestationData`.
@@ -129,6 +130,120 @@ impl SingleAttestationPool {
     }
 }
 
+/// The signature of one attester for an `AttestationData` in `pq_das`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PooledSignaturePqDas {
+    /// The committee of the attester at the slot of the attestation.
+    pub committee_index: u64,
+    pub signature: ConsensusSignature,
+    /// The signing root that the signature was verified for when it entered the pool.
+    pub signing_root: Hash256,
+    /// Whether the attester was PQ-active at `compute_epoch_at_slot(data.slot)`.
+    pub is_pq: bool,
+}
+
+/// The signatures of the attesters of one `AttestationData` in `pq_das`, by validator index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PooledAttestationPqDas {
+    pub data: AttestationData,
+    pub signatures: BTreeMap<u64, PooledSignaturePqDas>,
+}
+
+/// Verified unaggregated `pq_das` single attestations of the last two epochs, by slot and
+/// attestation data root.
+#[derive(Debug, Default)]
+pub struct SingleAttestationPoolPqDas {
+    attestations: BTreeMap<Slot, HashMap<Hash256, PooledAttestationPqDas>>,
+    lowest_permissible_slot: Slot,
+}
+
+impl SingleAttestationPoolPqDas {
+    /// Adds a verified `SingleAttestationPqDas` and prunes expired slots.
+    pub fn insert<E: EthSpec>(
+        &mut self,
+        attestation: &SingleAttestationPqDas,
+        signing_root: Hash256,
+        is_pq: bool,
+    ) -> InsertOutcome {
+        let data = &attestation.data;
+        if data.slot < self.lowest_permissible_slot {
+            return InsertOutcome::SlotTooLow {
+                lowest_permissible_slot: self.lowest_permissible_slot,
+            };
+        }
+
+        let pooled = self
+            .attestations
+            .entry(data.slot)
+            .or_default()
+            .entry(data.tree_hash_root())
+            .or_insert_with(|| PooledAttestationPqDas {
+                data: data.clone(),
+                signatures: BTreeMap::new(),
+            });
+        if pooled.signatures.contains_key(&attestation.attester_index) {
+            return InsertOutcome::AlreadyKnown;
+        }
+        pooled.signatures.insert(
+            attestation.attester_index,
+            PooledSignaturePqDas {
+                committee_index: attestation.committee_index,
+                signature: attestation.signature.clone(),
+                signing_root,
+                is_pq,
+            },
+        );
+        self.prune::<E>(data.slot);
+        InsertOutcome::Inserted
+    }
+
+    /// Drops attestations from epochs strictly before `epoch(current_slot) - 1`.
+    pub fn prune<E: EthSpec>(&mut self, current_slot: Slot) {
+        let lowest_permissible_slot = current_slot
+            .epoch(E::slots_per_epoch())
+            .saturating_sub(1u64)
+            .start_slot(E::slots_per_epoch());
+        if lowest_permissible_slot > self.lowest_permissible_slot {
+            self.lowest_permissible_slot = lowest_permissible_slot;
+            self.attestations = self.attestations.split_off(&lowest_permissible_slot);
+        }
+    }
+
+    /// Iterates over pooled `pq_das` attestation groups in ascending slot order.
+    pub fn iter(&self) -> impl Iterator<Item = &PooledAttestationPqDas> {
+        self.attestations.values().flat_map(HashMap::values)
+    }
+
+    /// Reconstructs canonical `SingleAttestationPqDas` entries for API queries.
+    pub fn iter_single_attestations(&self) -> impl Iterator<Item = SingleAttestationPqDas> + '_ {
+        self.iter().flat_map(|group| {
+            group
+                .signatures
+                .iter()
+                .map(|(&attester_index, pooled_sig)| SingleAttestationPqDas {
+                    committee_index: pooled_sig.committee_index,
+                    attester_index,
+                    data: group.data.clone(),
+                    signature: pooled_sig.signature.clone(),
+                })
+        })
+    }
+
+    /// Returns the pooled signatures for `data`, if any.
+    pub fn get(&self, data: &AttestationData) -> Option<&PooledAttestationPqDas> {
+        self.attestations
+            .get(&data.slot)?
+            .get(&data.tree_hash_root())
+    }
+
+    /// Total number of individual signatures in the pool.
+    pub fn num_signatures(&self) -> usize {
+        self.iter()
+            .map(|attestation| attestation.signatures.len())
+            .sum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +345,62 @@ mod tests {
             insert(&mut pool, &single_attestation(slots_per_epoch, 97, 1)),
             InsertOutcome::SlotTooLow {
                 lowest_permissible_slot: Epoch::new(2).start_slot(slots_per_epoch)
+            }
+        );
+    }
+
+    #[test]
+    fn pq_das_pool_inserts_dedups_iterates_and_prunes() {
+        let slots_per_epoch = E::slots_per_epoch();
+        let mut pool = SingleAttestationPoolPqDas::default();
+        let mk = |slot: u64, attester_index: u64, committee_index: u64, root: u8, sig_len: usize| {
+            SingleAttestationPqDas {
+                committee_index,
+                attester_index,
+                data: AttestationData {
+                    slot: Slot::new(slot),
+                    index: 0,
+                    beacon_block_root: Hash256::repeat_byte(root),
+                    source: Checkpoint::default(),
+                    target: Checkpoint {
+                        epoch: Epoch::new(0),
+                        root: Hash256::repeat_byte(1),
+                    },
+                },
+                signature: ConsensusSignature::from_bytes(&vec![0xab; sig_len]).unwrap(),
+            }
+        };
+        let bls_att = mk(2, 1, 3, 0xaa, 96);
+        let xmss_att = mk(2, 2, 4, 0xaa, 2264);
+
+        assert_eq!(
+            pool.insert::<E>(&bls_att, Hash256::repeat_byte(0x01), false),
+            InsertOutcome::Inserted
+        );
+        assert_eq!(
+            pool.insert::<E>(&bls_att, Hash256::repeat_byte(0x01), false),
+            InsertOutcome::AlreadyKnown
+        );
+        assert_eq!(
+            pool.insert::<E>(&xmss_att, Hash256::repeat_byte(0x02), true),
+            InsertOutcome::Inserted
+        );
+        assert_eq!(pool.num_signatures(), 2);
+
+        let mut exported: Vec<_> = pool.iter_single_attestations().collect();
+        exported.sort_by_key(|a| a.attester_index);
+        assert_eq!(exported, vec![bls_att.clone(), xmss_att]);
+
+        let epoch_2_att = mk(2 * slots_per_epoch, 9, 0, 0xbb, 96);
+        assert_eq!(
+            pool.insert::<E>(&epoch_2_att, Hash256::ZERO, false),
+            InsertOutcome::Inserted
+        );
+        assert_eq!(pool.num_signatures(), 1);
+        assert_eq!(
+            pool.insert::<E>(&bls_att, Hash256::ZERO, false),
+            InsertOutcome::SlotTooLow {
+                lowest_permissible_slot: Epoch::new(1).start_slot(slots_per_epoch)
             }
         );
     }

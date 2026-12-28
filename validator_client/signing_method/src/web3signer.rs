@@ -39,6 +39,7 @@ pub enum ForkName {
     Gloas,
     Heze,
     Izar,
+    PqDas,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -155,6 +156,11 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> Web3SignerObject<'a, E, Pa
             }),
             BeaconBlock::Izar(_) => Ok(Web3SignerObject::BeaconBlock {
                 version: ForkName::Izar,
+                block: None,
+                block_header: Some(block.block_header()),
+            }),
+            BeaconBlock::PqDas(_) => Ok(Web3SignerObject::BeaconBlock {
+                version: ForkName::PqDas,
                 block: None,
                 block_header: Some(block.block_header()),
             }),

@@ -69,6 +69,46 @@ pub fn izar_enabled_now<T: BeaconChainTypes>(chain: &BeaconChain<T>) -> bool {
     })
 }
 
+/// Whether the `pq_das` fork is active at the current slot. It is not before genesis, when the
+/// slot clock does not read.
+pub fn pq_das_enabled_now<T: BeaconChainTypes>(chain: &BeaconChain<T>) -> bool {
+    chain.slot().is_ok_and(|slot| {
+        chain
+            .spec
+            .fork_name_at_slot::<T::EthSpec>(slot)
+            .pq_das_enabled()
+    })
+}
+
+/// Rejects a request for `what` with a bad request if a post-quantum fork (`izar` or `pq_das`)
+/// removes that feature at `slot`. Unlike `reject_if_removed_in_izar`, do NOT use this for
+/// `voluntary_exits` or `bls_to_execution_changes`, which remain live in `pq_das`.
+pub fn reject_if_removed_in_pq_fork<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    slot: Slot,
+    what: &str,
+) -> Result<(), Rejection> {
+    let fork = chain.spec.fork_name_at_slot::<T::EthSpec>(slot);
+    if fork.izar_enabled() || fork.pq_das_enabled() {
+        return Err(warp_utils::reject::custom_bad_request(format!(
+            "{what} are removed in the {fork} fork"
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects a request for `what` with a bad request if a post-quantum fork (`izar` or `pq_das`)
+/// removes that feature at the current slot.
+pub fn reject_if_removed_in_pq_fork_now<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    what: &str,
+) -> Result<(), Rejection> {
+    match chain.slot() {
+        Ok(slot) => reject_if_removed_in_pq_fork(chain, slot, what),
+        Err(_) => Ok(()),
+    }
+}
+
 pub fn from_meta_data<E: EthSpec>(
     meta_data: &RwLock<MetaData<E>>,
     spec: &ChainSpec,

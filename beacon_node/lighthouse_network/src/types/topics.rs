@@ -105,7 +105,37 @@ pub fn core_topics_to_subscribe<E: EthSpec>(
         topics.retain(|kind| !is_removed_in_izar(kind));
     }
 
+    // [Modified in PQ-DAS] Aggregation, sync committees, and light client topics are removed,
+    // while voluntary exits and BLS-to-execution changes remain live for hybrid migration.
+    if fork_name.pq_das_enabled() {
+        topics.retain(|kind| !is_removed_in_pq_das(kind));
+    }
+
     topics
+}
+
+/// Whether the topic of `kind` is removed in `pq_das`. Unlike Izar, `VoluntaryExit` and
+/// `BlsToExecutionChange` remain live.
+pub fn is_removed_in_pq_das(kind: &GossipKind) -> bool {
+    match kind {
+        GossipKind::BeaconAggregateAndProof
+        | GossipKind::SignedContributionAndProof
+        | GossipKind::SyncCommitteeMessage(_)
+        | GossipKind::LightClientFinalityUpdate
+        | GossipKind::LightClientOptimisticUpdate => true,
+        GossipKind::BeaconBlock
+        | GossipKind::DataColumnSidecar(_)
+        | GossipKind::Attestation(_)
+        | GossipKind::VoluntaryExit
+        | GossipKind::ProposerSlashing
+        | GossipKind::AttesterSlashing
+        | GossipKind::BlsToExecutionChange
+        | GossipKind::ExecutionPayload
+        | GossipKind::PayloadAttestation
+        | GossipKind::ExecutionPayloadBid
+        | GossipKind::ProposerPreferences
+        | GossipKind::ExecutionProof => false,
+    }
 }
 
 /// Whether the topic of `kind` is removed in Izar: there is no aggregation, voluntary exits are
@@ -143,7 +173,9 @@ pub fn is_fork_non_core_topic(topic: &GossipTopic, fork_name: ForkName) -> bool 
         // Node may be aggregator of attestation and sync_committee_message topics for all known
         // forks before Izar. From Izar on there are no sync committees.
         GossipKind::Attestation(_) => true,
-        GossipKind::SyncCommitteeMessage(_) => !fork_name.izar_enabled(),
+        GossipKind::SyncCommitteeMessage(_) => {
+            !fork_name.izar_enabled() && !fork_name.pq_das_enabled()
+        }
         // All these topics are core-only
         GossipKind::BeaconBlock
         | GossipKind::BeaconAggregateAndProof

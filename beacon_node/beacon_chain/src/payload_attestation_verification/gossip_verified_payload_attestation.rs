@@ -11,11 +11,12 @@ use eth2::types::{EventKind, ForkVersionedResponse};
 use parking_lot::RwLock;
 use slot_clock::SlotClock;
 use state_processing::builder_deposits_cache::OnboardBuildersCache;
+use state_processing::per_block_processing::pq_das::verify_validator_signature_pq_das;
 use state_processing::per_block_processing::signature_sets::indexed_payload_attestation_signature_set_from_pubkeys;
 use types::{
     AttestationShufflingId, ChainSpec, Domain, EthSpec, Hash256, IndexedPayloadAttestation, PTC,
-    PayloadAttestationData, PayloadAttestationMessage, PayloadAttestationMessageIzar, SignedRoot,
-    Slot, xmss_verify,
+    PayloadAttestationData, PayloadAttestationMessage, PayloadAttestationMessageIzar,
+    PayloadAttestationMessagePqDas, SignedRoot, Slot, xmss_verify,
 };
 
 pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
@@ -48,13 +49,10 @@ impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessage<T> {
         let validator_index = payload_attestation_message.validator_index;
 
         // From Izar on a payload timeliness vote carries an XMSS signature, see
-        // `VerifiedPayloadAttestationMessageIzar`. One with a BLS signature is signed by nothing
-        // the chain accepts.
-        if ctx
-            .spec
-            .fork_name_at_slot::<T::EthSpec>(slot)
-            .izar_enabled()
-        {
+        // `VerifiedPayloadAttestationMessageIzar`. In `pq_das` it carries a `ConsensusSignature`,
+        // see `VerifiedPayloadAttestationMessagePqDas`.
+        let fork = ctx.spec.fork_name_at_slot::<T::EthSpec>(slot);
+        if fork.izar_enabled() || fork.pq_das_enabled() {
             return Err(Error::InvalidSignature);
         }
 
@@ -182,6 +180,77 @@ impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessageIzar<T> {
     }
 
     /// The payload timeliness committee of the slot of the vote.
+    pub fn ptc(&self) -> &PTC<T::EthSpec> {
+        &self.ptc
+    }
+}
+
+/// A `PayloadAttestationMessagePqDas` verified for gossip propagation: dual-mode BLS or leanXMSS
+/// signature dispatched by `is_pq_validator(head_state.validators[idx], epoch)`.
+#[derive(Educe)]
+#[educe(Clone, Debug)]
+pub struct VerifiedPayloadAttestationMessagePqDas<T: BeaconChainTypes> {
+    payload_attestation_message: PayloadAttestationMessagePqDas,
+    ptc: PTC<T::EthSpec>,
+}
+
+impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessagePqDas<T> {
+    pub fn new(
+        payload_attestation_message: PayloadAttestationMessagePqDas,
+        ctx: &GossipVerificationContext<'_, T>,
+    ) -> Result<Self, Error> {
+        let data = &payload_attestation_message.data;
+        let slot = data.slot;
+        let validator_index = payload_attestation_message.validator_index;
+
+        if !ctx
+            .spec
+            .fork_name_at_slot::<T::EthSpec>(slot)
+            .pq_das_enabled()
+        {
+            return Err(Error::InvalidSignature);
+        }
+
+        let ptc = verify_vote_and_get_ptc(data, validator_index, ctx)?;
+
+        let epoch = slot.epoch(T::EthSpec::slots_per_epoch());
+        let domain = ctx.spec.get_domain(
+            epoch,
+            Domain::PTCAttester,
+            &ctx.spec.fork_at_epoch(epoch),
+            ctx.genesis_validators_root,
+        );
+        let signing_root = data.signing_root(domain);
+
+        let head = ctx.canonical_head.cached_head();
+        let head_state = &head.snapshot.beacon_state;
+        if validator_index as usize >= head_state.validators().len() {
+            return Err(Error::UnknownValidatorIndex(validator_index));
+        }
+        let valid = verify_validator_signature_pq_das(
+            head_state,
+            validator_index as usize,
+            epoch,
+            signing_root,
+            &payload_attestation_message.signature,
+        )
+        .map_err(BeaconChainError::from)?;
+        if !valid {
+            return Err(Error::InvalidSignature);
+        }
+
+        observe_payload_attester(slot, validator_index, ctx)?;
+
+        Ok(Self {
+            payload_attestation_message,
+            ptc,
+        })
+    }
+
+    pub fn payload_attestation_message(&self) -> &PayloadAttestationMessagePqDas {
+        &self.payload_attestation_message
+    }
+
     pub fn ptc(&self) -> &PTC<T::EthSpec> {
         &self.ptc
     }

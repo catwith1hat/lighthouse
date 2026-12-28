@@ -314,8 +314,9 @@ pub async fn poll_sync_committee_duties<S: ValidatorStore + 'static, T: SlotCloc
         return Ok(());
     }
 
-    // Sync committees are removed at the Izar fork, so there are no duties to poll for.
-    if spec.fork_name_at_epoch(current_epoch).izar_enabled() {
+    // Sync committees are removed in Izar and `pq_das`, so there are no duties to poll for.
+    let epoch_fork = spec.fork_name_at_epoch(current_epoch);
+    if epoch_fork.izar_enabled() || epoch_fork.pq_das_enabled() {
         return Ok(());
     }
 

@@ -170,14 +170,10 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> SyncCommitteeService<S
                     continue;
                 }
 
-                // Sync committees are removed at the Izar fork: there are no messages or
+                // Sync committees are removed in Izar and `pq_das`: there are no messages or
                 // contributions to produce and no subnets to subscribe to.
-                if self
-                    .duties_service
-                    .spec
-                    .fork_name_at_slot::<S::E>(current_slot)
-                    .izar_enabled()
-                {
+                let slot_fork = self.duties_service.spec.fork_name_at_slot::<S::E>(current_slot);
+                if slot_fork.izar_enabled() || slot_fork.pq_das_enabled() {
                     continue;
                 }
 

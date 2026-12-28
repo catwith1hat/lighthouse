@@ -282,10 +282,9 @@ where
     }
 
     fn izar_duty(&self, slot: Slot) -> Result<IzarDuty, String> {
+        let fork = self.chain_spec.fork_name_at_slot::<S::E>(slot);
         IzarDuty::new(
-            self.chain_spec
-                .fork_name_at_slot::<S::E>(slot)
-                .izar_enabled(),
+            fork.izar_enabled() || fork.pq_das_enabled(),
             slot,
             &self.slot_clock,
         )
@@ -436,11 +435,13 @@ where
             &[validator_metrics::PAYLOAD_ATTESTATIONS],
         );
 
-        if self
-            .chain_spec
-            .fork_name_at_slot::<S::E>(slot)
-            .izar_enabled()
-        {
+        let slot_fork = self.chain_spec.fork_name_at_slot::<S::E>(slot);
+        if slot_fork.pq_das_enabled() {
+            return self
+                .sign_and_publish_pq_das(slot, duties, attestation_data, duty)
+                .await;
+        }
+        if slot_fork.izar_enabled() {
             return self
                 .sign_and_publish_izar(slot, duties, attestation_data, duty)
                 .await;
@@ -624,6 +625,103 @@ where
             %slot,
             %count,
             "Successfully published payload attestations"
+        );
+
+        Ok(())
+    }
+
+    /// As `sign_and_publish`, for `pq_das` dual-mode BLS/leanXMSS payload attestation messages.
+    async fn sign_and_publish_pq_das(
+        &self,
+        slot: Slot,
+        duties: Vec<PtcDuty>,
+        attestation_data: PayloadAttestationData,
+        duty: &IzarDuty,
+    ) -> Result<(), String> {
+        if attestation_data.slot != slot {
+            return Err("PQ-DAS payload attestation data has the wrong slot".into());
+        }
+        let signing_futures = duties.iter().map(|duty| {
+            let data = attestation_data.clone();
+            async move {
+                let result = self
+                    .validator_store
+                    .sign_pq_das_payload_attestation(duty.pubkey, data)
+                    .await;
+                (duty, result)
+            }
+        });
+
+        let mut messages = Vec::with_capacity(duties.len());
+        let results = duty
+            .wait(&self.slot_clock, join_all(signing_futures))
+            .await
+            .map_err(|error| format!("PQ-DAS payload attestation duty: {error:?}"))?;
+        for (duty, result) in results {
+            match result {
+                Ok(message) => messages.push(message),
+                Err(e) => {
+                    crit!(
+                        error = ?e,
+                        validator = ?duty.pubkey,
+                        %slot,
+                        "Failed to sign PQ-DAS payload attestation"
+                    );
+                }
+            }
+        }
+
+        if messages.is_empty() {
+            return Ok(());
+        }
+
+        let count = messages.len();
+        let fork_name = self.chain_spec.fork_name_at_slot::<S::E>(slot);
+        let messages = messages.as_slice();
+        let result = self
+            .beacon_nodes
+            .first_success(|beacon_node| async move {
+                duty.check(&self.slot_clock)
+                    .map_err(|error| format!("PQ-DAS payload attestation duty: {error:?}"))?;
+                let _timer = validator_metrics::start_timer_vec(
+                    &validator_metrics::PAYLOAD_ATTESTATION_SERVICE_TIMES,
+                    &[validator_metrics::PAYLOAD_ATTESTATIONS_HTTP_POST],
+                );
+                beacon_node
+                    .post_beacon_pool_payload_attestations_pq_das_ssz(messages, fork_name)
+                    .await
+                    .map_err(|e| format!("Failed to publish payload attestations (SSZ): {e:?}"))
+            })
+            .await;
+
+        if let Err(ssz_error) = result {
+            if duty.check(&self.slot_clock).is_err() {
+                return Err(ssz_error.to_string());
+            }
+            debug!(%slot, "SSZ publish failed, falling back to JSON");
+            self.beacon_nodes
+                .first_success(|beacon_node| async move {
+                    duty.check(&self.slot_clock)
+                        .map_err(|error| format!("PQ-DAS payload attestation duty: {error:?}"))?;
+                    let _timer = validator_metrics::start_timer_vec(
+                        &validator_metrics::PAYLOAD_ATTESTATION_SERVICE_TIMES,
+                        &[validator_metrics::PAYLOAD_ATTESTATIONS_HTTP_POST],
+                    );
+                    beacon_node
+                        .post_beacon_pool_payload_attestations_pq_das(messages, fork_name)
+                        .await
+                        .map_err(|e| {
+                            format!("Failed to publish payload attestations (JSON): {e:?}")
+                        })
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
+        info!(
+            %slot,
+            %count,
+            "Successfully published PQ-DAS payload attestations"
         );
 
         Ok(())

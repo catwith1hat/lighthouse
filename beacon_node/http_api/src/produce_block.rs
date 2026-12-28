@@ -77,10 +77,29 @@ fn bls_randao_reveal(
 /// and whether it is the placeholder for "no reveal".
 ///
 /// From Izar on the reveal is the VRF proof of the proposer for the slot, SSZ-encoded.
+/// In `pq_das`, both BLS signatures and VRF proofs are accepted according to the proposer's mode.
 fn randao_reveal_for_fork(
     query: &api_types::ValidatorBlocksQuery,
     fork_name: ForkName,
 ) -> Result<(RandaoReveal, bool), warp::Rejection> {
+    if fork_name.pq_das_enabled() {
+        return match &query.randao_reveal {
+            RandaoRevealQuery::Signature(signature) => {
+                let signature = signature.decompress().map_err(|e| {
+                    warp_utils::reject::custom_bad_request(format!(
+                        "randao reveal is not a valid BLS signature: {:?}",
+                        e
+                    ))
+                })?;
+                let is_infinity = signature.is_infinity();
+                Ok((signature.into(), is_infinity))
+            }
+            RandaoRevealQuery::VrfProof(proof) => {
+                let is_zero = proof.iter().all(|node| node.is_zero());
+                Ok((proof.clone().into(), is_zero))
+            }
+        };
+    }
     if !fork_name.izar_enabled() {
         let signature = bls_randao_reveal(query)?;
         let is_infinity = signature.is_infinity();

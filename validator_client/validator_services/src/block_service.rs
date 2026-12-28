@@ -720,13 +720,24 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         );
 
         let fork_name = self.chain_spec.fork_name_at_slot::<S::E>(slot);
-        let duty = IzarDuty::new(fork_name.izar_enabled(), slot, self.slot_clock.as_ref())
-            .map_err(|error| Self::izar_duty_error(error, orbit))?;
+        let duty = IzarDuty::new(
+            fork_name.izar_enabled() || fork_name.pq_das_enabled(),
+            slot,
+            self.slot_clock.as_ref(),
+        )
+        .map_err(|error| Self::izar_duty_error(error, orbit))?;
         let freshness = &duty;
 
         // From Izar on the RANDAO reveal of a block is the VRF proof of its proposer for the slot.
-        // Before, it is the proposer's BLS signature of the epoch.
-        let randao_reveal_result = if fork_name.izar_enabled() {
+        // In `pq_das`, PQ-active proposers supply a VRF proof while legacy BLS proposers supply
+        // a BLS signature.
+        let use_vrf = fork_name.izar_enabled()
+            || (fork_name.pq_das_enabled()
+                && self.validator_store.is_pq_active_at_epoch(
+                    &validator_pubkey,
+                    slot.epoch(S::E::slots_per_epoch()),
+                ));
+        let randao_reveal_result = if use_vrf {
             freshness
                 .wait(
                     self.slot_clock.as_ref(),

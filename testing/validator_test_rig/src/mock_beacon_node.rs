@@ -428,6 +428,7 @@ impl<E: EthSpec> MockBeaconNode<E> {
         let consensus_version = match envelope {
             ExecutionPayloadEnvelope::Gloas(_) => ForkName::Gloas,
             ExecutionPayloadEnvelope::Izar(_) => ForkName::Izar,
+            ExecutionPayloadEnvelope::PqDas(_) => ForkName::PqDas,
         };
 
         self.server

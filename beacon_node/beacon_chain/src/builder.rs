@@ -1023,6 +1023,7 @@ where
             // TODO: allow for persisting and loading the pool from disk.
             naive_aggregation_pool: <_>::default(),
             single_attestation_pool: <_>::default(),
+            single_attestation_pool_pq_das: <_>::default(),
             // TODO: allow for persisting and loading the pool from disk.
             naive_sync_aggregation_pool: <_>::default(),
             // TODO: allow for persisting and loading the pool from disk.

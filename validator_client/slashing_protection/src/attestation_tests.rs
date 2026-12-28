@@ -390,3 +390,166 @@ fn invalid_prev_surrounds_new_multiple() {
     }
     .run()
 }
+
+mod pq_das_tests {
+    use super::*;
+    use bls::PublicKeyBytes;
+    use tempfile::tempdir;
+
+    fn open_db() -> (SlashingDatabase, PublicKeyBytes, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let db = SlashingDatabase::create(&dir.path().join("slashing.sqlite")).unwrap();
+        let pk = PublicKeyBytes::deserialize(&[0u8; 48]).unwrap();
+        db.register_validator(pk).unwrap();
+        (db, pk, dir)
+    }
+
+    fn cp(epoch: u64, byte: u8) -> Checkpoint {
+        Checkpoint {
+            epoch: Epoch::new(epoch),
+            root: Hash256::repeat_byte(byte),
+        }
+    }
+
+    fn sr(byte: u8) -> SigningRoot {
+        Hash256::repeat_byte(byte).into()
+    }
+
+    #[test]
+    fn pq_das_multi_epoch_round_allowed_and_clause_1_enforced() {
+        let (db, pk, _dir) = open_db();
+        let src = cp(8, 0x01);
+        let tgt = cp(10, 0x02);
+
+        // Fresh votes in att_epoch 10 and 11 for the same FFG round succeed.
+        assert_eq!(
+            db.check_and_insert_pq_das_attestation(&pk, Epoch::new(10), src, tgt, sr(0x10)),
+            Ok(Safe::Valid)
+        );
+        assert_eq!(
+            db.check_and_insert_pq_das_attestation(&pk, Epoch::new(11), src, tgt, sr(0x11)),
+            Ok(Safe::Valid)
+        );
+
+        // Same att_epoch + same signing root is idempotent.
+        assert_eq!(
+            db.check_and_insert_pq_das_attestation(&pk, Epoch::new(10), src, tgt, sr(0x10)),
+            Ok(Safe::SameData)
+        );
+
+        // Clause 1: same att_epoch + different signing root is rejected as DoubleVote.
+        assert!(matches!(
+            db.check_and_insert_pq_das_attestation(&pk, Epoch::new(10), src, tgt, sr(0x99)),
+            Err(NotSafe::InvalidAttestation(InvalidAttestation::DoubleVote(_)))
+        ));
+    }
+
+    #[test]
+    fn pq_das_clause_2_ffg_double_vote_rejected() {
+        let (db, pk, _dir) = open_db();
+        assert_eq!(
+            db.check_and_insert_pq_das_attestation(
+                &pk,
+                Epoch::new(10),
+                cp(8, 0x01),
+                cp(10, 0x02),
+                sr(0x10)
+            ),
+            Ok(Safe::Valid)
+        );
+
+        // Different target.root at same target.epoch in a later att_epoch.
+        assert!(matches!(
+            db.check_and_insert_pq_das_attestation(
+                &pk,
+                Epoch::new(11),
+                cp(8, 0x01),
+                cp(10, 0x03),
+                sr(0x11)
+            ),
+            Err(NotSafe::InvalidAttestation(InvalidAttestation::DoubleVote(_)))
+        ));
+
+        // Different source at same target.epoch in a later att_epoch.
+        assert!(matches!(
+            db.check_and_insert_pq_das_attestation(
+                &pk,
+                Epoch::new(12),
+                cp(9, 0x01),
+                cp(10, 0x02),
+                sr(0x12)
+            ),
+            Err(NotSafe::InvalidAttestation(InvalidAttestation::DoubleVote(_)))
+        ));
+    }
+
+    #[test]
+    fn pq_das_clause_3_surround_votes_including_legacy_boundary() {
+        let (db, pk, _dir) = open_db();
+        // Pre-existing legacy vote (source=2, target=5).
+        let legacy = attestation_data_builder(2, 5);
+        assert_eq!(
+            db.with_transaction(|txn| db.check_and_insert_attestation(
+                &pk,
+                &legacy,
+                DEFAULT_DOMAIN,
+                txn
+            )),
+            Ok(Safe::Valid)
+        );
+
+        // New pq_das vote surrounds legacy vote (1 -> 6).
+        assert!(matches!(
+            db.check_and_insert_pq_das_attestation(
+                &pk,
+                Epoch::new(6),
+                cp(1, 0x01),
+                cp(6, 0x02),
+                sr(0x60)
+            ),
+            Err(NotSafe::InvalidAttestation(
+                InvalidAttestation::NewSurroundsPrev { .. }
+            ))
+        ));
+
+        // Valid pq_das vote (5 -> 10).
+        assert_eq!(
+            db.check_and_insert_pq_das_attestation(
+                &pk,
+                Epoch::new(10),
+                cp(5, 0x05),
+                cp(10, 0x10),
+                sr(0xaa)
+            ),
+            Ok(Safe::Valid)
+        );
+
+        // New pq_das vote surrounded by previous pq_das vote (6 -> 9).
+        assert!(matches!(
+            db.check_and_insert_pq_das_attestation(
+                &pk,
+                Epoch::new(11),
+                cp(6, 0x06),
+                cp(9, 0x09),
+                sr(0xbb)
+            ),
+            Err(NotSafe::InvalidAttestation(
+                InvalidAttestation::PrevSurroundsNew { .. }
+            ))
+        ));
+
+        // New pq_das vote surrounds previous pq_das vote (4 -> 11).
+        assert!(matches!(
+            db.check_and_insert_pq_das_attestation(
+                &pk,
+                Epoch::new(12),
+                cp(4, 0x04),
+                cp(11, 0x11),
+                sr(0xcc)
+            ),
+            Err(NotSafe::InvalidAttestation(
+                InvalidAttestation::NewSurroundsPrev { .. }
+            ))
+        ));
+    }
+}

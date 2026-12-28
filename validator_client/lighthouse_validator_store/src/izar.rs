@@ -54,7 +54,7 @@ use xmss::{LeafIndex, XmssSecretKey};
 
 /// The leaf of an XMSS key that signs the proof of possession of the key's registration. The
 /// leaf counter of a key hands out the leaves after it.
-const XMSS_REGISTRATION_LEAF: LeafIndex = 0;
+pub(super) const XMSS_REGISTRATION_LEAF: LeafIndex = 0;
 
 /// What [`LighthouseValidatorStore::start_izar_leaf_counters`] found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,7 +108,7 @@ impl KeyState {
 pub(super) struct Keys {
     work: Work,
     /// The number of CPUs that work on the keys may use at once.
-    workers: usize,
+    pub(super) workers: usize,
     /// The state of each signer, by the XMSS public key that the signer claims.
     states: Mutex<HashMap<XmssPublicKey, Arc<KeyState>>>,
 }
@@ -175,7 +175,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
 
     /// The post-quantum signer of `validator_pubkey`, if doppelganger protection lets the
     /// validator sign.
-    fn doppelganger_checked_izar_signer(
+    pub(super) fn doppelganger_checked_izar_signer(
         &self,
         validator_pubkey: PublicKeyBytes,
     ) -> Result<Arc<PqSigner>, Error> {
@@ -211,7 +211,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
 
     /// A dropped or expired caller stops waiting. Blocking work already running retains its
     /// permits, and checks that the caller is still waiting before reserving a leaf.
-    async fn run_izar_work<R: Send + 'static>(
+    pub(super) async fn run_izar_work<R: Send + 'static>(
         &self,
         class: WorkClass,
         duty: Arc<IzarDuty>,
@@ -556,7 +556,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
     }
 
     /// Expand the XMSS key of `signer`.
-    async fn prepare_izar_xmss_key(
+    pub(super) async fn prepare_izar_xmss_key(
         &self,
         signer: Arc<PqSigner>,
         class: WorkClass,
@@ -654,9 +654,9 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
     /// XMSS keys that are not, and derives the VRF trees that are not.
     ///
     /// The task runs one job at a time, behind the maintenance gate of the work pool. It does
-    /// nothing on a network that does not schedule the Izar fork.
+    /// nothing on a network that schedules neither the Izar nor the `pq_das` fork.
     pub fn start_izar_key_preparation(self: &Arc<Self>) {
-        if !self.spec.is_izar_scheduled() {
+        if !self.spec.is_izar_scheduled() && !self.spec.is_pq_das_scheduled() {
             return;
         }
         let store = self.clone();

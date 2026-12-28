@@ -447,8 +447,8 @@ pub fn get_beacon_state_sync_committees<T: BeaconChainTypes>(
                         .map_state_and_execution_optimistic_and_finalized(
                             &chain,
                             |state, execution_optimistic, finalized| {
-                                // An Izar state has no sync committees.
-                                crate::utils::reject_if_removed_in_izar(
+                                // Izar and pq_das states have no sync committees.
+                                crate::utils::reject_if_removed_in_pq_fork(
                                     &chain,
                                     state.slot(),
                                     "sync committees",

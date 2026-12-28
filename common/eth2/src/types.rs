@@ -642,12 +642,27 @@ pub struct HeadersQuery {
 }
 
 /// The signature of a block as the API serves it with the block's header: a BLS signature
-/// before Izar, an XMSS signature from Izar on. Both are 0x-prefixed hex, of different lengths.
+/// before Izar, an XMSS signature from Izar on, or a `ConsensusSignature` in `pq_das`. Both are
+/// 0x-prefixed hex, of different lengths.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum BlockSignatureBytes {
     Bls(SignatureBytes),
     Xmss(Box<XmssSignature>),
+}
+
+impl BlockSignatureBytes {
+    pub fn from_consensus_signature(signature: &ConsensusSignature) -> Option<Self> {
+        if let Some(xmss) = signature.as_xmss() {
+            Some(Self::Xmss(Box::new(xmss)))
+        } else if signature.is_bls() {
+            SignatureBytes::from_ssz_bytes(signature.as_bytes())
+                .ok()
+                .map(Self::Bls)
+        } else {
+            None
+        }
+    }
 }
 
 impl From<SignatureBytes> for BlockSignatureBytes {
@@ -675,21 +690,23 @@ pub struct BlockHeaderAndSignature {
 }
 
 /// The body of `POST beacon/pool/attestations`: single attestations with BLS signatures before
-/// Izar, with XMSS signatures from Izar on. The two are told apart by the length of the signatures.
+/// Izar, with XMSS signatures from Izar on, or dual-signature submissions in `pq_das`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SingleAttestations {
     Bls(Vec<SingleAttestation>),
     Izar(Vec<SingleAttestationIzar>),
+    PqDas(Vec<SingleAttestationSubmissionPqDas>),
 }
 
 /// The body of `POST beacon/pool/payload_attestations`: payload attestation messages with BLS
-/// signatures before Izar, with XMSS signatures from Izar on.
+/// signatures before Izar, with XMSS signatures from Izar on, or `ConsensusSignature` in `pq_das`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PayloadAttestationMessages {
     Bls(Vec<PayloadAttestationMessage>),
     Izar(Vec<PayloadAttestationMessageIzar>),
+    PqDas(Vec<PayloadAttestationMessagePqDas>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1507,6 +1524,7 @@ impl<'de> ContextDeserialize<'de, ForkName> for SseExtendedPayloadAttributes {
 pub enum EventKind<E: EthSpec> {
     Attestation(Box<Attestation<E>>),
     SingleAttestation(Box<SingleAttestation>),
+    SingleAttestationPqDas(Box<SingleAttestationPqDas>),
     Block(SseBlock),
     BlobSidecar(SseBlobSidecar),
     DataColumnSidecar(SseDataColumnSidecar),
@@ -1541,7 +1559,9 @@ impl<E: EthSpec> EventKind<E> {
             EventKind::BlobSidecar(_) => "blob_sidecar",
             EventKind::DataColumnSidecar(_) => "data_column_sidecar",
             EventKind::Attestation(_) => "attestation",
-            EventKind::SingleAttestation(_) => "single_attestation",
+            EventKind::SingleAttestation(_) | EventKind::SingleAttestationPqDas(_) => {
+                "single_attestation"
+            }
             EventKind::VoluntaryExit(_) => "voluntary_exit",
             EventKind::FinalizedCheckpoint(_) => "finalized_checkpoint",
             EventKind::ChainReorg(_) => "chain_reorg",
@@ -1568,11 +1588,20 @@ impl<E: EthSpec> EventKind<E> {
             "attestation" => Ok(EventKind::Attestation(serde_json::from_str(data).map_err(
                 |e| ServerError::InvalidServerSentEvent(format!("Attestation: {:?}", e)),
             )?)),
-            "single_attestation" => Ok(EventKind::SingleAttestation(
-                serde_json::from_str(data).map_err(|e| {
-                    ServerError::InvalidServerSentEvent(format!("SingleAttestation: {:?}", e))
-                })?,
-            )),
+            "single_attestation" => {
+                if let Ok(single) = serde_json::from_str::<Box<SingleAttestation>>(data) {
+                    Ok(EventKind::SingleAttestation(single))
+                } else {
+                    Ok(EventKind::SingleAttestationPqDas(
+                        serde_json::from_str(data).map_err(|e| {
+                            ServerError::InvalidServerSentEvent(format!(
+                                "SingleAttestation: {:?}",
+                                e
+                            ))
+                        })?,
+                    ))
+                }
+            }
             "block" => Ok(EventKind::Block(serde_json::from_str(data).map_err(
                 |e| ServerError::InvalidServerSentEvent(format!("Block: {:?}", e)),
             )?)),
@@ -3250,6 +3279,7 @@ mod test {
             ExecutionPayload::Gloas(ExecutionPayloadGloas::<Spec>::arbitrary(&mut u).unwrap()),
             ExecutionPayload::Heze(ExecutionPayloadHeze::<Spec>::arbitrary(&mut u).unwrap()),
             ExecutionPayload::Izar(ExecutionPayloadIzar::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::PqDas(ExecutionPayloadPqDas::<Spec>::arbitrary(&mut u).unwrap()),
         ];
         let merged_forks = &ForkName::list_all()[2..];
         assert_eq!(
@@ -3324,6 +3354,16 @@ mod test {
             {
                 let execution_payload = ExecutionPayload::Izar(
                     ExecutionPayloadIzar::<Spec>::arbitrary(&mut u).unwrap(),
+                );
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
+                ExecutionPayloadAndBlobs {
+                    execution_payload,
+                    blobs_bundle,
+                }
+            },
+            {
+                let execution_payload = ExecutionPayload::PqDas(
+                    ExecutionPayloadPqDas::<Spec>::arbitrary(&mut u).unwrap(),
                 );
                 let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
                 ExecutionPayloadAndBlobs {
@@ -3420,5 +3460,128 @@ mod izar_pool_tests {
             serde_json::from_str::<PayloadAttestationMessages>(&json).unwrap(),
             votes
         );
+    }
+}
+
+#[cfg(test)]
+mod pq_das_pool_tests {
+    use super::*;
+    use ssz_types::VariableList;
+    use types::consts::pq_das::{BLS_SIGNATURE_SIZE, XMSS_SIGNATURE_SIZE};
+
+    #[test]
+    fn single_attestation_submission_json_ssz_round_trip() {
+        let bls = VariableList::new(vec![0x11u8; BLS_SIGNATURE_SIZE]).unwrap();
+        let xmss = VariableList::new(vec![0x22u8; XMSS_SIGNATURE_SIZE]).unwrap();
+
+        for (bls_signature, xmss_signature) in [
+            (bls.clone(), xmss.clone()),
+            (bls.clone(), VariableList::empty()),
+            (VariableList::empty(), xmss.clone()),
+        ] {
+            let sub = SingleAttestationSubmissionPqDas {
+                committee_index: 3,
+                attester_index: 7,
+                data: AttestationData::default(),
+                bls_signature,
+                xmss_signature,
+            };
+            let json = serde_json::to_string(&sub).unwrap();
+            assert_eq!(
+                serde_json::from_str::<SingleAttestationSubmissionPqDas>(&json).unwrap(),
+                sub
+            );
+            let ssz_bytes = sub.as_ssz_bytes();
+            assert_eq!(
+                SingleAttestationSubmissionPqDas::from_ssz_bytes(&ssz_bytes).unwrap(),
+                sub
+            );
+        }
+
+        let batch = SingleAttestations::PqDas(vec![SingleAttestationSubmissionPqDas {
+            committee_index: 1,
+            attester_index: 2,
+            data: AttestationData::default(),
+            bls_signature: bls,
+            xmss_signature: xmss,
+        }]);
+        let json = serde_json::to_string(&batch).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SingleAttestations>(&json).unwrap(),
+            batch
+        );
+    }
+
+    #[test]
+    fn payload_attestations_pq_das_mixed_batch_round_trip() {
+        let bls_sig = ConsensusSignature::from_bytes(&[0x33u8; BLS_SIGNATURE_SIZE]).unwrap();
+        let xmss_sig = ConsensusSignature::from_bytes(&[0x44u8; XMSS_SIGNATURE_SIZE]).unwrap();
+        let data = PayloadAttestationData {
+            slot: Slot::new(4),
+            beacon_block_root: Hash256::repeat_byte(0xaa),
+            payload_present: true,
+            blob_data_available: false,
+        };
+        let batch = vec![
+            PayloadAttestationMessagePqDas {
+                validator_index: 1,
+                data: data.clone(),
+                signature: bls_sig,
+            },
+            PayloadAttestationMessagePqDas {
+                validator_index: 2,
+                data,
+                signature: xmss_sig,
+            },
+        ];
+        let json = serde_json::to_string(&batch).unwrap();
+        let decoded: Vec<PayloadAttestationMessagePqDas> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, batch);
+        let wrapped = PayloadAttestationMessages::PqDas(batch.clone());
+        let wrapped_json = serde_json::to_string(&wrapped).unwrap();
+        let decoded_wrapped: PayloadAttestationMessages =
+            serde_json::from_str(&wrapped_json).unwrap();
+        match decoded_wrapped {
+            PayloadAttestationMessages::PqDas(items) => assert_eq!(items, batch),
+            other => panic!("expected PqDas variant, got {other:?}"),
+        }
+        let ssz = batch.as_ssz_bytes();
+        assert_eq!(
+            Vec::<PayloadAttestationMessagePqDas>::from_ssz_bytes(&ssz).unwrap(),
+            batch
+        );
+    }
+
+    #[test]
+    fn event_kind_single_attestation_pq_das_sse_round_trip() {
+        let att = SingleAttestationPqDas {
+            committee_index: 5,
+            attester_index: 11,
+            data: AttestationData::default(),
+            signature: ConsensusSignature::from_bytes(&[0x55u8; XMSS_SIGNATURE_SIZE]).unwrap(),
+        };
+        let event: EventKind<Spec> = EventKind::SingleAttestationPqDas(Box::new(att.clone()));
+        assert_eq!(event.topic_name(), "single_attestation");
+        let data = serde_json::to_string(&att).unwrap();
+        let decoded = EventKind::<Spec>::from_sse_bytes("single_attestation", &data).unwrap();
+        assert_eq!(
+            decoded,
+            EventKind::SingleAttestationPqDas(Box::new(att))
+        );
+    }
+
+    #[test]
+    fn block_signature_bytes_from_consensus_signature() {
+        let bls = ConsensusSignature::from_bytes(&[0x01u8; BLS_SIGNATURE_SIZE]).unwrap();
+        assert!(matches!(
+            BlockSignatureBytes::from_consensus_signature(&bls),
+            Some(BlockSignatureBytes::Bls(_))
+        ));
+        let xmss = ConsensusSignature::from_bytes(&[0x02u8; XMSS_SIGNATURE_SIZE]).unwrap();
+        assert!(matches!(
+            BlockSignatureBytes::from_consensus_signature(&xmss),
+            Some(BlockSignatureBytes::Xmss(_))
+        ));
+        assert!(BlockSignatureBytes::from_consensus_signature(&ConsensusSignature::empty()).is_none());
     }
 }

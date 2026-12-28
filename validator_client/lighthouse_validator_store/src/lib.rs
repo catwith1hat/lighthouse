@@ -21,14 +21,16 @@ use task_executor::TaskExecutor;
 use tracing::{Instrument, debug, error, info, info_span, instrument, warn};
 use types::{
     AbstractExecPayload, Address, AggregateAndProof, Attestation, AttestationData, BeaconBlock,
-    BlindedPayload, ChainSpec, ContributionAndProof, Domain, Epoch, EthSpec,
+    BlindedPayload, ChainSpec, ConsensusSignature, ContributionAndProof, Domain, Epoch, EthSpec,
     ExecutionPayloadEnvelope, Fork, FullPayload, Graffiti, Hash256, PayloadAttestationData,
-    PayloadAttestationMessage, PayloadAttestationMessageIzar, ProposerPreferences, SelectionProof,
-    SignedAggregateAndProof, SignedBeaconBlock, SignedContributionAndProof,
-    SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeGloas,
-    SignedExecutionPayloadEnvelopeIzar, SignedProposerPreferences, SignedProposerPreferencesIzar,
-    SignedRoot, SignedValidatorRegistrationData, SignedVoluntaryExit, SingleAttestation,
-    SingleAttestationIzar, Slot, SyncAggregatorSelectionData, SyncCommitteeContribution,
+    PayloadAttestationMessage, PayloadAttestationMessageIzar, PayloadAttestationMessagePqDas,
+    ProposerPreferences, SelectionProof, SignedAggregateAndProof, SignedBeaconBlock,
+    SignedContributionAndProof, SignedExecutionPayloadEnvelope,
+    SignedExecutionPayloadEnvelopeGloas, SignedExecutionPayloadEnvelopeIzar,
+    SignedExecutionPayloadEnvelopePqDas, SignedProposerPreferences, SignedProposerPreferencesIzar,
+    SignedProposerPreferencesPqDas, SignedRoot, SignedValidatorRegistrationData,
+    SignedVoluntaryExit, SingleAttestation, SingleAttestationIzar,
+    SingleAttestationSubmissionPqDas, Slot, SyncAggregatorSelectionData, SyncCommitteeContribution,
     SyncCommitteeMessage, SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData,
     VoluntaryExit, VrfProof, graffiti::GraffitiString,
 };
@@ -40,9 +42,12 @@ use validator_store::{
 
 mod izar;
 mod izar_work;
+mod pq_das;
 
 #[cfg(test)]
 mod izar_tests;
+#[cfg(test)]
+mod pq_das_tests;
 
 pub type Error = ValidatorStoreError<SigningError>;
 
@@ -503,6 +508,89 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         let signing_epoch = block.epoch();
         let signing_context = self.signing_context(Domain::BeaconProposer, signing_epoch);
         let domain_hash = signing_context.domain_hash(&self.spec);
+
+        let pq_das = block.to_ref().fork_name_unchecked().pq_das_enabled();
+        if pq_das != self.spec.fork_name_at_epoch(signing_epoch).pq_das_enabled() {
+            return Err(Error::UnsupportedBlockSignature);
+        }
+        if pq_das {
+            if self.is_pq_das_validator_active(&validator_pubkey, signing_epoch) {
+                let result = self
+                    .sign_izar(
+                        validator_pubkey,
+                        block.signing_root(domain_hash),
+                        izar::IzarSlashable::Block { slot: block.slot() },
+                        Some(block.slot()),
+                    )
+                    .await;
+                izar::record_izar_signing_result(
+                    &validator_metrics::SIGNED_BLOCKS_TOTAL,
+                    "block",
+                    validator_pubkey,
+                    &result,
+                );
+                return SignedBeaconBlock::from_block_pq_das(
+                    block,
+                    ConsensusSignature::from_xmss(&result?),
+                )
+                .map_err(|error| Error::Middleware(format!("{error:?}")));
+            }
+            let signing_method = self.doppelganger_checked_signing_method(validator_pubkey)?;
+            let slashing_status = if signing_method
+                .requires_local_slashing_protection(self.enable_web3signer_slashing_protection)
+            {
+                self.slashing_protection.check_and_insert_block_proposal(
+                    &validator_pubkey,
+                    &block.block_header(),
+                    domain_hash,
+                )
+            } else {
+                Ok(Safe::Valid)
+            };
+            return match slashing_status {
+                Ok(Safe::Valid) => {
+                    validator_metrics::inc_counter_vec(
+                        &validator_metrics::SIGNED_BLOCKS_TOTAL,
+                        &[validator_metrics::SUCCESS],
+                    );
+                    let signature = signing_method
+                        .get_signature(
+                            SignableMessage::BeaconBlock(&block),
+                            signing_context,
+                            &self.spec,
+                            &self.task_executor,
+                        )
+                        .await?;
+                    SignedBeaconBlock::from_block_pq_das(
+                        block,
+                        ConsensusSignature::from_bls(&signature),
+                    )
+                    .map_err(|_| Error::UnsupportedBlockSignature)
+                }
+                Ok(Safe::SameData) => {
+                    warn!("Skipping signing of previously signed block");
+                    validator_metrics::inc_counter_vec(
+                        &validator_metrics::SIGNED_BLOCKS_TOTAL,
+                        &[validator_metrics::SAME_DATA],
+                    );
+                    Err(Error::SameData)
+                }
+                Err(NotSafe::UnregisteredValidator(pk)) => {
+                    validator_metrics::inc_counter_vec(
+                        &validator_metrics::SIGNED_BLOCKS_TOTAL,
+                        &[validator_metrics::UNREGISTERED],
+                    );
+                    Err(Error::Slashable(NotSafe::UnregisteredValidator(pk)))
+                }
+                Err(e) => {
+                    validator_metrics::inc_counter_vec(
+                        &validator_metrics::SIGNED_BLOCKS_TOTAL,
+                        &[validator_metrics::SLASHABLE],
+                    );
+                    Err(Error::Slashable(e))
+                }
+            };
+        }
 
         let izar = block.to_ref().fork_name_unchecked().izar_enabled();
         if izar != self.spec.fork_name_at_epoch(signing_epoch).izar_enabled() {
@@ -1048,7 +1136,8 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
         validator_pubkey: PublicKeyBytes,
         slot: Slot,
     ) -> Result<VrfProof, Error> {
-        if !self.spec.fork_name_at_slot::<E>(slot).izar_enabled() {
+        let fork = self.spec.fork_name_at_slot::<E>(slot);
+        if !fork.izar_enabled() && !fork.pq_das_enabled() {
             return Err(Error::Middleware(format!(
                 "the RANDAO reveal of slot {slot} is not a VRF proof"
             )));
@@ -1060,6 +1149,16 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
         self.initialized_validators()
             .write()
             .set_index(validator_pubkey, index);
+    }
+
+    fn set_validator_pq_activation_epoch(&self, pubkey: &PublicKeyBytes, epoch: Option<Epoch>) {
+        self.initialized_validators()
+            .write()
+            .set_pq_activation_epoch(pubkey, epoch);
+    }
+
+    fn is_pq_active_at_epoch(&self, pubkey: &PublicKeyBytes, epoch: Epoch) -> bool {
+        self.is_pq_das_validator_active(pubkey, epoch)
     }
 
     async fn sign_block(
@@ -1091,12 +1190,10 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
     ) -> impl Stream<Item = Result<Vec<SingleAttestation>, Error>> + Send {
         let store = self.clone();
         stream::once(async move {
-            // From Izar on an attestation carries an XMSS signature: see `sign_izar_attestations`.
+            // From Izar on and in `pq_das`, use `sign_izar_attestations` / `sign_pq_das_attestations`.
             if attestations.iter().any(|attestation| {
-                store
-                    .spec
-                    .fork_name_at_slot::<E>(attestation.data.slot)
-                    .izar_enabled()
+                let fork = store.spec.fork_name_at_slot::<E>(attestation.data.slot);
+                fork.izar_enabled() || fork.pq_das_enabled()
             }) {
                 return Err(Error::IzarNotImplemented);
             }
@@ -1175,6 +1272,15 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
     ) -> impl Stream<Item = Result<Vec<SingleAttestationIzar>, Error>> + Send {
         self.clone()
             .sign_izar_attestation_batch(attestations)
+            .map(Ok)
+    }
+
+    fn sign_pq_das_attestations(
+        self: &Arc<Self>,
+        attestations: Vec<AttestationToSign>,
+    ) -> impl Stream<Item = Result<Vec<SingleAttestationSubmissionPqDas>, Error>> + Send {
+        self.clone()
+            .sign_pq_das_attestation_batch(attestations)
             .map(Ok)
     }
 
@@ -1586,6 +1692,15 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
         })
     }
 
+    async fn sign_pq_das_payload_attestation(
+        &self,
+        validator_pubkey: PublicKeyBytes,
+        data: PayloadAttestationData,
+    ) -> Result<PayloadAttestationMessagePqDas, Error> {
+        self.sign_pq_das_payload_attestation_data(validator_pubkey, data)
+            .await
+    }
+
     /// Sign an `ExecutionPayloadEnvelope` for Gloas (local building).
     /// The proposer acts as the builder and signs with the BeaconBuilder domain.
     ///
@@ -1599,6 +1714,45 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             Domain::BeaconBuilder,
             envelope.slot().epoch(E::slots_per_epoch()),
         );
+
+        if let ExecutionPayloadEnvelope::PqDas(envelope) = envelope {
+            let slot = envelope.slot();
+            let signing_epoch = slot.epoch(E::slots_per_epoch());
+            self.check_pq_das_signing_epoch(signing_epoch)?;
+            let signature = if self.is_pq_das_validator_active(&validator_pubkey, signing_epoch) {
+                let domain_hash = self
+                    .signing_context(Domain::BeaconBuilder, signing_epoch)
+                    .domain_hash(&self.spec);
+                let sig = self
+                    .sign_izar(
+                        validator_pubkey,
+                        envelope.signing_root(domain_hash),
+                        izar::IzarSlashable::No,
+                        Some(slot),
+                    )
+                    .await?;
+                ConsensusSignature::from_xmss(&sig)
+            } else {
+                let signing_method = self.doppelganger_bypassed_signing_method(validator_pubkey)?;
+                let wrapped = ExecutionPayloadEnvelope::PqDas(envelope.clone());
+                let sig = signing_method
+                    .get_signature::<E, FullPayload<E>>(
+                        SignableMessage::ExecutionPayloadEnvelope(&wrapped),
+                        signing_context,
+                        &self.spec,
+                        &self.task_executor,
+                    )
+                    .await
+                    .map_err(Error::SpecificError)?;
+                ConsensusSignature::from_bls(&sig)
+            };
+            return Ok(SignedExecutionPayloadEnvelope::PqDas(
+                SignedExecutionPayloadEnvelopePqDas {
+                    message: envelope,
+                    signature,
+                },
+            ));
+        }
 
         if let ExecutionPayloadEnvelope::Izar(envelope) = envelope {
             let slot = envelope.slot();
@@ -1697,6 +1851,15 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             message: preferences,
             signature,
         })
+    }
+
+    async fn sign_pq_das_proposer_preferences(
+        &self,
+        validator_pubkey: PublicKeyBytes,
+        preferences: ProposerPreferences,
+    ) -> Result<SignedProposerPreferencesPqDas, Error> {
+        self.sign_pq_das_proposer_preferences_data(validator_pubkey, preferences)
+            .await
     }
 
     async fn sign_request_auth_v1(

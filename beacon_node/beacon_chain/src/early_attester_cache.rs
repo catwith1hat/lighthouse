@@ -127,14 +127,18 @@ impl<E: EthSpec> EarlyAttesterCache<E> {
         let epoch = state.current_epoch();
         let committee_lengths = CommitteeLengths::new(state)?;
         let source = state.current_justified_checkpoint();
-        let target_slot = epoch.start_slot(E::slots_per_epoch());
-        let target = Checkpoint {
-            epoch,
-            root: if state.slot() <= target_slot {
-                beacon_block_root
-            } else {
-                *state.get_block_root(target_slot)?
-            },
+        let target = if state.fork_name_unchecked().pq_das_enabled() {
+            crate::beacon_chain::pq_das_target_checkpoint(state, epoch, beacon_block_root)?
+        } else {
+            let target_slot = epoch.start_slot(E::slots_per_epoch());
+            Checkpoint {
+                epoch,
+                root: if state.slot() <= target_slot {
+                    beacon_block_root
+                } else {
+                    *state.get_block_root(target_slot)?
+                },
+            }
         };
 
         let (blobs, data_columns) = match block.data() {

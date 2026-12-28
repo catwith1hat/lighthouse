@@ -159,6 +159,33 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         })
     }
 
+    /// Create a new `Work` event for an unaggregated `pq_das` attestation.
+    pub fn send_unaggregated_attestation_pq_das(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        attestation: types::SingleAttestationPqDas,
+        subnet_id: SubnetId,
+        seen_timestamp: Duration,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || {
+            processor.process_gossip_attestation_pq_das(
+                message_id,
+                peer_id,
+                Box::new(attestation),
+                subnet_id,
+                ReprocessAllowance::BlockAndPayload,
+                seen_timestamp,
+            )
+        };
+
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::GossipAttestationIzar(Box::new(process_fn)),
+        })
+    }
+
     /// Create a new `Work` event for some aggregated attestation.
     pub fn send_aggregated_attestation(
         self: &Arc<Self>,
@@ -592,6 +619,24 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         })
     }
 
+    pub fn send_gossip_proposer_preferences_pq_das(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        preferences: Arc<types::SignedProposerPreferencesPqDas>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::GossipProposerPreferences(Box::new(move || {
+                let result = processor
+                    .chain
+                    .verify_proposer_preferences_pq_das_for_gossip(preferences);
+                processor.handle_proposer_preferences_result(message_id, peer_id, result)
+            })),
+        })
+    }
+
     pub fn send_gossip_execution_payload_bid(
         self: &Arc<Self>,
         message_id: MessageId,
@@ -646,6 +691,29 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let processor = self.clone();
         let process_fn = move || {
             processor.process_gossip_payload_attestation_izar(
+                message_id,
+                peer_id,
+                payload_attestation_message,
+                ReprocessAllowance::BlockOnly,
+            )
+        };
+
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::GossipPayloadAttestation(Box::new(process_fn)),
+        })
+    }
+
+    /// Create a new `Work` event for a payload attestation message of the `pq_das` fork.
+    pub fn send_gossip_payload_attestation_pq_das(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        payload_attestation_message: Box<types::PayloadAttestationMessagePqDas>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || {
+            processor.process_gossip_payload_attestation_pq_das(
                 message_id,
                 peer_id,
                 payload_attestation_message,

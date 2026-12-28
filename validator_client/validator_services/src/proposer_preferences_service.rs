@@ -195,11 +195,17 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> ProposerPreferencesSer
 
         let mut bls = Vec::new();
         let mut xmss = Vec::new();
+        let mut pq_das = Vec::new();
         for (pubkey, preferences) in preferences_to_sign {
             if !self.preference_is_timely(preferences.proposal_slot) {
                 continue;
             }
-            let result = if fork_name.izar_enabled() {
+            let result = if fork_name.pq_das_enabled() {
+                self.validator_store
+                    .sign_pq_das_proposer_preferences(pubkey, preferences)
+                    .await
+                    .map(|signed| pq_das.push(signed))
+            } else if fork_name.izar_enabled() {
                 self.validator_store
                     .sign_izar_proposer_preferences(pubkey, preferences)
                     .await
@@ -214,7 +220,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> ProposerPreferencesSer
                 error!(error = ?e, validator = ?pubkey, "Failed to sign proposer preferences");
             }
         }
-        if fork_name.izar_enabled() {
+        if fork_name.pq_das_enabled() {
+            self.submit_preferences(epoch, fork_name, pq_das).await
+        } else if fork_name.izar_enabled() {
             self.submit_preferences(epoch, fork_name, xmss).await
         } else {
             self.submit_preferences(epoch, fork_name, bls).await
