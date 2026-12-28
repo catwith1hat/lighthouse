@@ -126,6 +126,11 @@ pub enum BlockProcessingError {
         signatures: usize,
         participants: usize,
     },
+    /// Each PQ-DAS vote needs one signature per participant, even within the block budget.
+    PqDasSignatureCountMismatch {
+        signatures: usize,
+        participants: usize,
+    },
     /// The block carries more attestation signatures, in its attestations and its attester
     /// slashings, than `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`.
     AttestationSignaturesLimitExceeded {
@@ -426,6 +431,19 @@ pub enum AttestationInvalid {
     BadIndexedAttestation(IndexedAttestationInvalid),
     /// The overloaded "data.index" field is invalid (post-Gloas).
     BadOverloadedDataIndex,
+    /// Attestation slot is not one of the slots audited by the current block (PQ-DAS).
+    NotAuditedSlot { slot: Slot },
+    /// Attestation committee bits do not select strictly the audited committee (PQ-DAS).
+    NotAuditedCommittee {
+        expected: CommitteeIndex,
+        found: Vec<CommitteeIndex>,
+    },
+    /// Attestation aggregation bits have no set bit (PQ-DAS).
+    EmptyAggregationBits,
+    /// Attestation target epoch does not match the active FFG round start epoch (PQ-DAS).
+    InvalidRoundTargetEpoch { expected: Epoch, found: Epoch },
+    /// Attestation references the previous FFG round while in round 1 (PQ-DAS).
+    PreviousRoundUnavailable,
 }
 
 impl From<BlockOperationError<IndexedAttestationInvalid>>

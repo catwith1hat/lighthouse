@@ -138,9 +138,12 @@ impl CommitteeCache {
             return Err(BeaconStateError::InsufficientValidators);
         }
 
-        let committees_per_slot =
+        let committees_per_slot = if state.fork_name_unchecked().pq_das_enabled() {
+            E::get_committee_count_per_slot_pq_das(active_validator_indices.len(), spec)
+        } else {
             E::get_committee_count_per_slot(active_validator_indices.len(), spec)
-                .map_err(BeaconStateError::ArithError)? as u64;
+        }
+        .map_err(BeaconStateError::ArithError)? as u64;
 
         let seed = state.get_seed(epoch, Domain::BeaconAttester, spec)?;
 

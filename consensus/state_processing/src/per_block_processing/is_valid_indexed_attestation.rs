@@ -29,11 +29,16 @@ pub fn is_valid_indexed_attestation<E: EthSpec>(
     // [New in Gloas:EIP7688] Gloas attesting indices have no type-level bound, so check the
     // spec's maximum here. Pre-Gloas attestation types already enforce an equal or tighter bound
     // in SSZ.
+    let max_indices = if matches!(indexed_attestation, IndexedAttestationRef::PqDas(_)) {
+        E::MaxValidatorsPerSlotPqDas::to_usize()
+    } else {
+        E::MaxValidatorsPerSlot::to_usize()
+    };
     verify!(
-        indices.len() <= E::MaxValidatorsPerSlot::to_usize(),
+        indices.len() <= max_indices,
         Invalid::IndicesExceedMaxLength {
             length: indices.len(),
-            max: E::MaxValidatorsPerSlot::to_usize(),
+            max: max_indices,
         }
     );
 
@@ -68,6 +73,36 @@ pub fn is_valid_indexed_attestation<E: EthSpec>(
                 indexed_attestation_xmss_signature_sets(state, indexed_attestation, spec)?;
             verify!(
                 verify_xmss_signature_sets(&signature_sets),
+                Invalid::BadSignature
+            );
+        }
+        return Ok(());
+    }
+
+    // [Modified in PQ-DAS] A PQ-DAS attestation has one dual-mode `ConsensusSignature` for each
+    // index, dispatched per-validator at `att_epoch`.
+    if let IndexedAttestationRef::PqDas(indexed_attestation) = indexed_attestation {
+        let validator_count = state.validators().len() as u64;
+        if let Some(&highest_index) = indices.last() {
+            verify!(
+                highest_index < validator_count,
+                Invalid::UnknownValidator(highest_index)
+            );
+        }
+        verify!(
+            indexed_attestation.signature.len() == indices.len(),
+            Invalid::SignatureCountMismatch {
+                signatures: indexed_attestation.signature.len(),
+                indices: indices.len(),
+            }
+        );
+        if verify_signatures.is_true() {
+            verify!(
+                super::pq_das::verify_indexed_attestation_signatures_pq_das(
+                    state,
+                    indexed_attestation,
+                    spec,
+                )?,
                 Invalid::BadSignature
             );
         }

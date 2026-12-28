@@ -132,11 +132,15 @@ pub fn verify_execution_payload_envelope_at_slot<E: EthSpec>(
     slot: Slot,
     spec: &ChainSpec,
 ) -> Result<(), EnvelopeProcessingError> {
-    envelope_verify!(
-        matches!(signed_envelope, SignedExecutionPayloadEnvelope::Izar(_))
-            == spec.fork_name_at_slot::<E>(slot).izar_enabled(),
-        EnvelopeProcessingError::ForkMismatch
-    );
+    let slot_fork = spec.fork_name_at_slot::<E>(slot);
+    let envelope_matches_fork = match signed_envelope {
+        SignedExecutionPayloadEnvelope::Gloas(_) => {
+            slot_fork.gloas_enabled() && !slot_fork.izar_enabled() && !slot_fork.pq_das_enabled()
+        }
+        SignedExecutionPayloadEnvelope::Izar(_) => slot_fork.izar_enabled(),
+        SignedExecutionPayloadEnvelope::PqDas(_) => slot_fork.pq_das_enabled(),
+    };
+    envelope_verify!(envelope_matches_fork, EnvelopeProcessingError::ForkMismatch);
     let envelope = signed_envelope.message();
     let payload = envelope.payload();
 
@@ -269,11 +273,18 @@ pub fn verify_execution_payload_envelope_at_slot<E: EthSpec>(
                     })?
                     .verify()
             }
-            // TODO(pq-das): verify PQ-DAS dual-mode envelope signature in Milestone 2.
-            SignedExecutionPayloadEnvelope::PqDas(_) => {
-                return Err(EnvelopeProcessingError::BeaconStateError(
-                    BeaconStateError::IncorrectStateVariant,
-                ));
+            SignedExecutionPayloadEnvelope::PqDas(signed_envelope) => {
+                crate::per_block_processing::pq_das::verify_execution_payload_envelope_signature_pq_das(
+                    state,
+                    signed_envelope,
+                    spec,
+                )
+                .map_err(|e| match e {
+                    SignatureSetError::BeaconStateError(e) => {
+                        EnvelopeProcessingError::BeaconStateError(e)
+                    }
+                    _ => EnvelopeProcessingError::BadSignature,
+                })?
             }
         };
         if !is_signature_valid {

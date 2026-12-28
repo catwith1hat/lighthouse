@@ -34,7 +34,10 @@ use crate::{
         BuilderPqDas,
     },
     consolidation::PendingConsolidation,
-    core::{ChainSpec, Domain, Epoch, EthSpec, Hash256, RelativeEpoch, RelativeEpochError, Slot},
+    core::{
+        Bytes40, ChainSpec, Domain, Epoch, EthSpec, Hash256, RelativeEpoch, RelativeEpochError,
+        Slot,
+    },
     deposit::PendingDeposit,
     execution::{
         Eth1Data, ExecutionPayloadHeaderBellatrix, ExecutionPayloadHeaderCapella,
@@ -2904,6 +2907,33 @@ impl<E: EthSpec> BeaconState<E> {
             }
         }
 
+        if let BeaconState::PqDas(state) = self {
+            let new_len = state.validators.len();
+            let pad = ssz::ProgressiveBitList::with_capacity(new_len);
+            state.previous_round_target_votes = state.previous_round_target_votes.union(&pad);
+            state.current_round_target_votes = state.current_round_target_votes.union(&pad);
+        }
+
+        Ok(index)
+    }
+
+    /// Add a validator with optional PQ-DAS key material to the registry of a `pq_das` state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_pq_das_validator_to_registry(
+        &mut self,
+        pubkey: PublicKeyBytes,
+        withdrawal_credentials: Hash256,
+        amount: u64,
+        pq_pubkey: Bytes40,
+        vrf_root: VrfRoot,
+        pq_activation_epoch: Option<Epoch>,
+        spec: &ChainSpec,
+    ) -> Result<usize, BeaconStateError> {
+        let index = self.add_validator_to_registry(pubkey, withdrawal_credentials, amount, spec)?;
+        let validator = self.get_validator_mut(index)?;
+        validator.pq_pubkey = pq_pubkey;
+        validator.vrf_root = vrf_root;
+        validator.pq_activation_epoch = pq_activation_epoch;
         Ok(index)
     }
 
@@ -2959,6 +2989,36 @@ impl<E: EthSpec> BeaconState<E> {
                 .get_mut(builder_index as usize)
                 .ok_or(BeaconStateError::UnknownBuilder(builder_index))? = builder;
         }
+        Ok(builder_index)
+    }
+
+    /// Add a builder with optional PQ-DAS key material to the registry of a `pq_das` state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_pq_das_builder_to_registry(
+        &mut self,
+        pubkey: PublicKeyBytes,
+        version: u8,
+        withdrawal_credentials: Hash256,
+        amount: u64,
+        slot: Slot,
+        pq_pubkey: Bytes40,
+        pq_activation_epoch: Option<Epoch>,
+        spec: &ChainSpec,
+    ) -> Result<BuilderIndex, BeaconStateError> {
+        let builder_index = self.add_builder_to_registry(
+            pubkey,
+            version,
+            withdrawal_credentials,
+            amount,
+            slot,
+            spec,
+        )?;
+        let builder = self
+            .builders_mut()?
+            .into_get_mut(builder_index as usize)
+            .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
+        builder.pq_pubkey = pq_pubkey;
+        builder.pq_activation_epoch = pq_activation_epoch;
         Ok(builder_index)
     }
 
@@ -3648,10 +3708,39 @@ impl<E: EthSpec> BeaconState<E> {
         previous_epoch: Epoch,
         spec: &ChainSpec,
     ) -> Result<bool, safe_arith::ArithError> {
+        if let BeaconState::PqDas(state) = self {
+            if state.current_ffg_round <= 1 {
+                return Ok(false);
+            }
+            return Ok(state
+                .current_ffg_round
+                .safe_sub(1)?
+                .safe_sub(state.finalized_round)?
+                > spec.min_rounds_to_inactivity_penalty);
+        }
         Ok(
             (previous_epoch.safe_sub(self.finalized_checkpoint().epoch)?)
                 > spec.min_epochs_to_inactivity_penalty,
         )
+    }
+
+    /// Return the maximum number of epochs before a `pq_das` FFG round times out:
+    /// `1` when `S == 1`, or `FFG_ROUND_TIMEOUT_MULTIPLIER * S` otherwise.
+    pub fn get_max_ffg_round_epochs(&self, spec: &ChainSpec) -> Result<u64, BeaconStateError> {
+        let s = match self.get_committee_count_at_slot(self.slot()) {
+            Ok(count) => count,
+            Err(_) => {
+                let active_count = self
+                    .get_active_validator_indices_unchecked(self.current_epoch())?
+                    .len();
+                E::get_committee_count_per_slot_pq_das(active_count, spec)? as u64
+            }
+        };
+        if s == 1 {
+            Ok(1)
+        } else {
+            Ok(spec.ffg_round_timeout_multiplier.safe_mul(s)?)
+        }
     }
 
     /// Get the `SyncCommittee` associated with the next slot. Useful because sync committees

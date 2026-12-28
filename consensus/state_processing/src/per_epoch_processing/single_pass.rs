@@ -531,6 +531,14 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         // Recompute the effective balance after every top-up to a newly created validator.
         let mut added_validators = Vec::new();
         for deposit in ctxt.new_validator_deposits {
+            if fork_name.pq_das_enabled() {
+                if let Some(validator_index) =
+                    super::pq_das::apply_pending_deposit_pq_das(state, &deposit, spec)?
+                {
+                    added_validators.push(validator_index);
+                }
+                continue;
+            }
             if izar_enabled {
                 // [Modified in Izar:EIP8530] A deposit names its validator by an XMSS public
                 // key, no deposit signature is verified, and no validator with BLS withdrawal
@@ -724,9 +732,14 @@ pub fn process_ptc_window<E: EthSpec>(
         lookahead_ptcs.push(ptc.into_iter().map(|v| v as u64).collect::<Vec<u64>>());
     }
 
-    // The committees have `PTC_SIZE_IZAR` members from Izar on, so the window has another type.
+    // The committees have `PTC_SIZE_IZAR` / `PTC_SIZE_PQ_DAS` members, so the window has
+    // another type.
     match state {
         BeaconState::Izar(state) => {
+            state.ptc_window =
+                rotate_ptc_window::<E, _>(&state.ptc_window, slots_per_epoch, lookahead_ptcs)?;
+        }
+        BeaconState::PqDas(state) => {
             state.ptc_window =
                 rotate_ptc_window::<E, _>(&state.ptc_window, slots_per_epoch, lookahead_ptcs)?;
         }

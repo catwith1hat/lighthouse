@@ -95,6 +95,12 @@ pub struct ProposerSlashingPqDas {
     pub signed_header_2: SignedBeaconBlockHeaderPqDas,
 }
 
+impl ProposerSlashingPqDas {
+    pub fn proposer_index(&self) -> u64 {
+        self.signed_header_1.message.proposer_index
+    }
+}
+
 /// Signed voluntary exit in `pq_das`.
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize, Encode, Decode, TreeHash)]

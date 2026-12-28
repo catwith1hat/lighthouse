@@ -5,8 +5,10 @@ use crate::per_block_processing::{
         ProposerSlashingValidationError,
     },
     izar::verify_proposer_slashing_izar,
+    pq_das::{verify_exit_pq_das, verify_proposer_slashing_pq_das},
     verify_attester_slashing, verify_attester_slashing_izar_serially,
-    verify_bls_to_execution_change, verify_exit, verify_proposer_slashing,
+    verify_attester_slashing_pq_das_serially, verify_bls_to_execution_change, verify_exit,
+    verify_proposer_slashing,
 };
 #[cfg(feature = "arbitrary")]
 use arbitrary::Arbitrary;
@@ -18,7 +20,8 @@ use std::marker::PhantomData;
 use types::{
     AttesterSlashing, AttesterSlashingBase, AttesterSlashingOnDisk, AttesterSlashingRefOnDisk,
     BeaconState, ChainSpec, Epoch, EthSpec, Fork, ForkVersion, ProposerSlashing,
-    ProposerSlashingIzar, SignedBlsToExecutionChange, SignedVoluntaryExit,
+    ProposerSlashingIzar, ProposerSlashingPqDas, SignedBlsToExecutionChange, SignedVoluntaryExit,
+    SignedVoluntaryExitPqDas,
 };
 
 const MAX_FORKS_VERIFIED_AGAINST: usize = 2;
@@ -243,6 +246,8 @@ impl<E: EthSpec> VerifyOperation<E> for AttesterSlashing<E> {
     ) -> Result<SigVerifiedOp<Self, E>, Self::Error> {
         if let AttesterSlashing::Izar(attester_slashing) = &self {
             verify_attester_slashing_izar_serially(state, attester_slashing, spec)?;
+        } else if let AttesterSlashing::PqDas(attester_slashing) = &self {
+            verify_attester_slashing_pq_das_serially(state, attester_slashing, spec)?;
         } else {
             verify_attester_slashing(state, self.to_ref(), VerifySignatures::True, spec)?;
         }
@@ -251,10 +256,23 @@ impl<E: EthSpec> VerifyOperation<E> for AttesterSlashing<E> {
 
     #[allow(clippy::arithmetic_side_effects)]
     fn verification_epochs(&self) -> SmallVec<[Epoch; MAX_FORKS_VERIFIED_AGAINST]> {
-        smallvec![
-            self.attestation_1().data().target.epoch,
-            self.attestation_2().data().target.epoch
-        ]
+        if matches!(self, AttesterSlashing::PqDas(_)) {
+            smallvec![
+                self.attestation_1()
+                    .data()
+                    .slot
+                    .epoch(E::slots_per_epoch()),
+                self.attestation_2()
+                    .data()
+                    .slot
+                    .epoch(E::slots_per_epoch()),
+            ]
+        } else {
+            smallvec![
+                self.attestation_1().data().target.epoch,
+                self.attestation_2().data().target.epoch
+            ]
+        }
     }
 }
 
@@ -305,6 +323,64 @@ impl<E: EthSpec> VerifyOperation<E> for ProposerSlashingIzar {
                 .slot
                 .epoch(E::slots_per_epoch())
         ]
+    }
+}
+
+impl<E: EthSpec> VerifyOperation<E> for ProposerSlashingPqDas {
+    type Error = ProposerSlashingValidationError;
+
+    fn validate(
+        self,
+        state: &BeaconState<E>,
+        spec: &ChainSpec,
+    ) -> Result<SigVerifiedOp<Self, E>, Self::Error> {
+        verify_proposer_slashing_pq_das(&self, state, VerifySignatures::True, spec)?;
+        Ok(SigVerifiedOp::new(self, state))
+    }
+
+    #[allow(clippy::arithmetic_side_effects)]
+    fn verification_epochs(&self) -> SmallVec<[Epoch; MAX_FORKS_VERIFIED_AGAINST]> {
+        smallvec![
+            self.signed_header_1
+                .message
+                .slot
+                .epoch(E::slots_per_epoch())
+        ]
+    }
+}
+
+impl<E: EthSpec> VerifyOperation<E> for SignedVoluntaryExitPqDas {
+    type Error = ExitValidationError;
+
+    fn validate(
+        self,
+        state: &BeaconState<E>,
+        spec: &ChainSpec,
+    ) -> Result<SigVerifiedOp<Self, E>, Self::Error> {
+        verify_exit_pq_das(state, None, &self, VerifySignatures::True, spec)?;
+        Ok(SigVerifiedOp::new(self, state))
+    }
+
+    fn verification_epochs(&self) -> SmallVec<[Epoch; MAX_FORKS_VERIFIED_AGAINST]> {
+        smallvec![]
+    }
+}
+
+impl<E: EthSpec> VerifyOperationAt<E> for SignedVoluntaryExitPqDas {
+    fn validate_at(
+        self,
+        state: &BeaconState<E>,
+        validate_at_epoch: Epoch,
+        spec: &ChainSpec,
+    ) -> Result<SigVerifiedOp<Self, E>, Self::Error> {
+        verify_exit_pq_das(
+            state,
+            Some(validate_at_epoch),
+            &self,
+            VerifySignatures::True,
+            spec,
+        )?;
+        Ok(SigVerifiedOp::new(self, state))
     }
 }
 
@@ -444,6 +520,32 @@ impl TransformPersist for ProposerSlashing {
 }
 
 impl TransformPersist for ProposerSlashingIzar {
+    type Persistable = Self;
+    type PersistableRef<'a> = &'a Self;
+
+    fn as_persistable_ref(&self) -> Self::PersistableRef<'_> {
+        self
+    }
+
+    fn from_persistable(persistable: Self::Persistable) -> Self {
+        persistable
+    }
+}
+
+impl TransformPersist for ProposerSlashingPqDas {
+    type Persistable = Self;
+    type PersistableRef<'a> = &'a Self;
+
+    fn as_persistable_ref(&self) -> Self::PersistableRef<'_> {
+        self
+    }
+
+    fn from_persistable(persistable: Self::Persistable) -> Self {
+        persistable
+    }
+}
+
+impl TransformPersist for SignedVoluntaryExitPqDas {
     type Persistable = Self;
     type PersistableRef<'a> = &'a Self;
 

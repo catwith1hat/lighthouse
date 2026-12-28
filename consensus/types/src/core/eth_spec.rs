@@ -230,6 +230,25 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
         )
     }
 
+    /// Return the number of audit committees per slot for `pq_das`.
+    ///
+    /// Partitions all active validators of `epoch` into `S` audit committees per slot so each
+    /// audited committee averages ~`TARGET_AUDITED_ATTESTERS_PER_EPOCH / SLOTS_PER_EPOCH`
+    /// validators, shrinking smoothly to `S = 1` when `active_validator_count <= target`.
+    fn get_committee_count_per_slot_pq_das(
+        active_validator_count: usize,
+        spec: &ChainSpec,
+    ) -> Result<usize, ArithError> {
+        let target = spec.target_audited_attesters_per_epoch as usize;
+        let groups = active_validator_count
+            .safe_add(target.safe_sub(1)?)?
+            .safe_div(target)?;
+        Ok(std::cmp::max(
+            1,
+            std::cmp::min(Self::MaxCommitteesPerSlotPqDas::to_usize(), groups),
+        ))
+    }
+
     fn get_committee_count_per_slot_with(
         active_validator_count: usize,
         max_committees_per_slot: usize,

@@ -18,7 +18,7 @@ use types::{
 
 pub use self::verify_attester_slashing::{
     get_slashable_indices, get_slashable_indices_modular, verify_attester_slashing,
-    verify_attester_slashing_izar_serially,
+    verify_attester_slashing_izar_serially, verify_attester_slashing_pq_das_serially,
 };
 pub use self::verify_proposer_slashing::verify_proposer_slashing;
 pub use altair::sync_committee::process_sync_aggregate;
@@ -45,6 +45,7 @@ pub mod errors;
 mod is_valid_indexed_attestation;
 mod is_valid_indexed_payload_attestation;
 pub mod izar;
+pub mod pq_das;
 pub mod process_operations;
 pub mod signature_sets;
 pub mod tests;
@@ -137,8 +138,7 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
         .map_err(BlockProcessingError::InconsistentStateFork)?;
 
     // Capture the parent slot before process_block_header advances latest_block_header.
-    let mut parent_slot = fork_name
-        .izar_enabled()
+    let mut parent_slot = (fork_name.izar_enabled() || fork_name.pq_das_enabled())
         .then(|| state.latest_block_header().slot);
 
     // Process deferred execution requests from the parent's envelope.
@@ -208,6 +208,13 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
                     verify_signatures,
                     spec,
                 )?;
+            } else if fork_name.pq_das_enabled() {
+                pq_das::process_execution_payload_bid_pq_das(
+                    state,
+                    body.signed_execution_payload_bid_pq_das()?,
+                    verify_signatures,
+                    spec,
+                )?;
             } else {
                 parent_slot = Some(state.latest_execution_payload_bid()?.slot);
                 process_execution_payload_bid(
@@ -230,6 +237,13 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
 
     process_randao(state, block, verify_randao, ctxt, spec)?;
+    if fork_name.pq_das_enabled() {
+        let p_slot = parent_slot.ok_or(BlockProcessingError::BeaconStateError(
+            BeaconStateError::MissingParentSlot,
+        ))?;
+        let audit_seed = pq_das::get_proposer_audit_seed(state, block.body(), ctxt, spec)?;
+        pq_das::record_audited_slots(state, p_slot, audit_seed, spec)?;
+    }
     if !fork_name.izar_enabled() {
         process_eth1_data(state, block.body().eth1_data()?)?;
     }
@@ -345,6 +359,10 @@ pub fn verify_block_signature<E: EthSpec, Payload: AbstractExecPayload<E>>(
         );
         return Ok(());
     }
+    // [Modified in PQ-DAS] The block carries a dual-mode `ConsensusSignature`.
+    if block.fork_name_unchecked().pq_das_enabled() {
+        return pq_das::verify_block_signature_pq_das(state, block, ctxt, spec);
+    }
 
     verify!(
         block_proposal_signature_set(
@@ -376,6 +394,9 @@ pub fn process_randao<E: EthSpec, Payload: AbstractExecPayload<E>>(
 ) -> Result<(), BlockProcessingError> {
     if let Ok(randao_reveal) = block.body().randao_reveal_izar() {
         return izar::process_randao_izar(state, randao_reveal, verify_signatures, ctxt, spec);
+    }
+    if let Ok(randao_reveal) = block.body().randao_reveal_pq_das() {
+        return pq_das::process_randao_pq_das(state, randao_reveal, verify_signatures, ctxt, spec);
     }
     let randao_reveal = block.body().randao_reveal()?;
 
@@ -617,6 +638,9 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
     if block.fork_name_unchecked().izar_enabled() {
         return izar::process_parent_execution_payload_izar(state, block, spec);
     }
+    if block.fork_name_unchecked().pq_das_enabled() {
+        return pq_das::process_parent_execution_payload_pq_das(state, block, spec);
+    }
 
     let bid_parent_block_hash = block
         .body()
@@ -692,11 +716,12 @@ pub fn apply_parent_execution_requests<E: EthSpec>(
         ExecutionRequestsRef::Izar(requests) => {
             izar::apply_parent_execution_payload_izar(state, requests, spec)
         }
-        ExecutionRequestsRef::Electra(_) | ExecutionRequestsRef::PqDas(_) => {
-            Err(BlockProcessingError::BeaconStateError(
-                BeaconStateError::IncorrectStateVariant,
-            ))
+        ExecutionRequestsRef::PqDas(requests) => {
+            pq_das::apply_parent_execution_payload_pq_das(state, requests, spec)
         }
+        ExecutionRequestsRef::Electra(_) => Err(BlockProcessingError::BeaconStateError(
+            BeaconStateError::IncorrectStateVariant,
+        )),
     }
 }
 

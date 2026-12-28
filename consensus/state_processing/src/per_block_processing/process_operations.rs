@@ -30,6 +30,16 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
             spec,
         );
     }
+    if block_body.fork_name().pq_das_enabled() {
+        return pq_das::process_operations_pq_das(
+            state,
+            block_body,
+            verify_signatures,
+            parent_slot,
+            ctxt,
+            spec,
+        );
+    }
 
     // [New in Gloas:EIP7688] The spec asserts the operation list lengths explicitly.
     if state.fork_name_unchecked().gloas_enabled() {
@@ -116,8 +126,10 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         (
             "attester_slashings",
             block_body.attester_slashings_len(),
-            // [Modified in Izar] `MAX_ATTESTER_SLASHINGS_IZAR`
-            if block_body.fork_name().izar_enabled() {
+            // [Modified in Izar / PQ-DAS]
+            if block_body.fork_name().pq_das_enabled() {
+                E::MaxAttesterSlashingsPqDas::to_usize()
+            } else if block_body.fork_name().izar_enabled() {
                 E::MaxAttesterSlashingsIzar::to_usize()
             } else {
                 E::MaxAttesterSlashingsElectra::to_usize()
@@ -126,8 +138,10 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         (
             "attestations",
             block_body.attestations_len(),
-            // [Modified in Izar] `MAX_ATTESTATIONS_IZAR`
-            if block_body.fork_name().izar_enabled() {
+            // [Modified in Izar / PQ-DAS]
+            if block_body.fork_name().pq_das_enabled() {
+                E::MaxAttestationsPqDas::to_usize()
+            } else if block_body.fork_name().izar_enabled() {
                 E::MaxAttestationsIzar::to_usize()
             } else {
                 E::MaxAttestationsElectra::to_usize()
@@ -138,8 +152,9 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         (
             "voluntary_exits",
             block_body
-                .voluntary_exits()
+                .voluntary_exits_pq_das()
                 .map(|exits| exits.len())
+                .or_else(|_| block_body.voluntary_exits().map(|exits| exits.len()))
                 .unwrap_or(0),
             E::MaxVoluntaryExits::to_usize(),
         ),

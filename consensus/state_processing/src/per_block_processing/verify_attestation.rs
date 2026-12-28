@@ -101,11 +101,53 @@ fn verify_casper_ffg_vote<E: EthSpec>(
     state: &BeaconState<E>,
 ) -> Result<()> {
     let data = attestation.data();
+    let att_epoch = data.slot.epoch(E::slots_per_epoch());
+    if let BeaconState::PqDas(pq_state) = state {
+        if att_epoch >= pq_state.current_round_start_epoch {
+            verify!(
+                data.target.epoch == pq_state.current_round_start_epoch,
+                Invalid::InvalidRoundTargetEpoch {
+                    expected: pq_state.current_round_start_epoch,
+                    found: data.target.epoch,
+                }
+            );
+            verify!(
+                data.source == pq_state.current_justified_checkpoint,
+                Invalid::WrongJustifiedCheckpoint {
+                    state: Box::new(pq_state.current_justified_checkpoint),
+                    attestation: Box::new(data.source),
+                    is_current: true,
+                }
+            );
+            return Ok(());
+        } else {
+            verify!(
+                pq_state.current_ffg_round > 1,
+                Invalid::PreviousRoundUnavailable
+            );
+            verify!(
+                data.target.epoch == pq_state.previous_round_start_epoch,
+                Invalid::InvalidRoundTargetEpoch {
+                    expected: pq_state.previous_round_start_epoch,
+                    found: data.target.epoch,
+                }
+            );
+            verify!(
+                data.source == pq_state.previous_justified_checkpoint,
+                Invalid::WrongJustifiedCheckpoint {
+                    state: Box::new(pq_state.previous_justified_checkpoint),
+                    attestation: Box::new(data.source),
+                    is_current: false,
+                }
+            );
+            return Ok(());
+        }
+    }
     verify!(
-        data.target.epoch == data.slot.epoch(E::slots_per_epoch()),
+        data.target.epoch == att_epoch,
         Invalid::TargetEpochSlotMismatch {
             target_epoch: data.target.epoch,
-            slot_epoch: data.slot.epoch(E::slots_per_epoch()),
+            slot_epoch: att_epoch,
         }
     );
     if data.target.epoch == state.current_epoch() {

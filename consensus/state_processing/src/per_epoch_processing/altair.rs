@@ -34,30 +34,51 @@ pub fn process_epoch<E: EthSpec>(
     initialize_epoch_cache(state, spec)?;
     initialize_progressive_balances_cache::<E>(state, spec)?;
 
-    // Sync committees are removed in Izar.
-    let has_sync_committees = !state.fork_name_unchecked().izar_enabled();
+    // Sync committees are removed in Izar and PQ-DAS.
+    let fork_name = state.fork_name_unchecked();
+    let has_sync_committees = !fork_name.izar_enabled() && !fork_name.pq_das_enabled();
     let sync_committee = if has_sync_committees {
         Some(state.current_sync_committee()?.clone())
     } else {
         None
     };
 
-    // Justification and finalization.
-    let justification_and_finalization_state = process_justification_and_finalization(state, spec)?;
-    justification_and_finalization_state.apply_changes_to_state(state);
-
-    // In a single pass:
-    // - Inactivity updates
-    // - Rewards and penalties
-    // - Registry updates
-    // - Slashings
-    // - Effective balance updates
-    //
-    // The `process_eth1_data_reset` is not covered in the single pass, but happens afterwards
-    // without loss of correctness.
     let current_epoch_progressive_balances = state.progressive_balances_cache().clone();
     let current_epoch_total_active_balance = state.get_total_active_balance()?;
-    let epoch_result = process_epoch_single_pass(state, spec, SinglePassConfig::default())?;
+
+    let epoch_result = if fork_name.pq_das_enabled() {
+        super::pq_das::process_justification_and_finalization(state, spec)?;
+        super::pq_das::process_inactivity_updates(state, spec)?;
+        super::pq_das::process_rewards_and_penalties(state, spec)?;
+        super::pq_das::process_builder_pending_payments(state, spec)?;
+        process_epoch_single_pass(
+            state,
+            spec,
+            SinglePassConfig {
+                inactivity_updates: false,
+                rewards_and_penalties: false,
+                builder_pending_payments: false,
+                attesting_set_update: false,
+                ..SinglePassConfig::enable_all()
+            },
+        )?
+    } else {
+        // Justification and finalization.
+        let justification_and_finalization_state =
+            process_justification_and_finalization(state, spec)?;
+        justification_and_finalization_state.apply_changes_to_state(state);
+
+        // In a single pass:
+        // - Inactivity updates
+        // - Rewards and penalties
+        // - Registry updates
+        // - Slashings
+        // - Effective balance updates
+        //
+        // The `process_eth1_data_reset` is not covered in the single pass, but happens afterwards
+        // without loss of correctness.
+        process_epoch_single_pass(state, spec, SinglePassConfig::default())?
+    };
     let participation_summary = epoch_result.summary;
 
     // Reset eth1 data votes.
@@ -80,6 +101,10 @@ pub fn process_epoch<E: EthSpec>(
 
     // Rotate current/previous epoch participation
     process_participation_flag_updates(state)?;
+
+    if fork_name.pq_das_enabled() {
+        super::pq_das::process_audited_slots_reset(state)?;
+    }
 
     if has_sync_committees {
         process_sync_committee_updates(state, spec)?;

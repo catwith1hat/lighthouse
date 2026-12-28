@@ -1,6 +1,10 @@
 #![allow(clippy::arithmetic_side_effects)]
 
 use super::izar::is_valid_randao_reveal_izar;
+use super::pq_das::{
+    bls_check_for_builder, bls_check_for_validator, indexed_attestation_signing_root_pq_das,
+    verify_signature_counts_pq_das,
+};
 use super::signature_sets::{Error as SignatureSetError, *};
 use super::xmss_signature_sets::{
     XmssSignatureSet, block_proposal_xmss_signature_set, execution_payload_bid_xmss_signature_set,
@@ -17,9 +21,11 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
+use tree_hash::TreeHash;
 use types::{
     AbstractExecPayload, AttestationRef, AttesterSlashingRef, BeaconState, BeaconStateError,
-    ChainSpec, EthSpec, Hash256, IndexedAttestationIzar, IndexedAttestationRef, SignedBeaconBlock,
+    ChainSpec, Domain, EthSpec, Hash256, IndexedAttestationIzar, IndexedAttestationPqDas,
+    IndexedAttestationRef, SignedBeaconBlock, SignedRoot, SigningData, is_valid_vrf_proof,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -133,13 +139,17 @@ impl OrdinaryXmssStats {
 #[derive(Default)]
 pub struct ParallelSignatureSets<'a> {
     sets: Vec<SignatureSet<'a>>,
-    /// The XMSS signatures of an Izar block.
+    /// Owned BLS signature checks decoded from `pq_das` `ConsensusSignature` fields.
+    pq_das_bls_sets: Vec<(PublicKey, Hash256, bls::Signature)>,
+    /// The XMSS signatures of an Izar or PQ-DAS block.
     xmss_sets: Vec<XmssSignatureSet<'a>>,
     /// Set for an Izar block, which has no BLS signature: `sets` is then empty, which is valid.
     izar: bool,
-    /// Set if an Izar block was found invalid while its signatures were included: its RANDAO
-    /// reveal is not the VRF proof of its proposer, or one of its attestations does not carry
-    /// one signature for each attester. Verification then fails, as for an invalid signature.
+    /// Set for a PQ-DAS block, which may have zero borrowed BLS `sets`.
+    pq_das: bool,
+    /// Set if an Izar or PQ-DAS block was found invalid while its signatures were included: its
+    /// RANDAO reveal is not valid, or one of its attestations does not carry one signature for
+    /// each attester. Verification then fails, as for an invalid signature.
     invalid: bool,
 }
 
@@ -147,8 +157,10 @@ impl<'a> From<Vec<SignatureSet<'a>>> for ParallelSignatureSets<'a> {
     fn from(sets: Vec<SignatureSet<'a>>) -> Self {
         Self {
             sets,
+            pq_das_bls_sets: Vec::new(),
             xmss_sets: Vec::new(),
             izar: false,
+            pq_das: false,
             invalid: false,
         }
     }
@@ -268,6 +280,22 @@ where
             return Ok(());
         }
 
+        if block.fork_name_unchecked().pq_das_enabled() {
+            self.sets.pq_das = true;
+            if verify_signature_counts_pq_das(block.message().body(), self.spec).is_err() {
+                self.sets.invalid = true;
+                return Ok(());
+            }
+            self.include_randao_reveal(block, verified_proposer_index)?;
+            self.include_proposer_slashings(block)?;
+            self.include_attester_slashings(block)?;
+            self.include_attestations(block, ctxt)?;
+            self.include_exits(block)?;
+            self.include_bls_to_execution_changes(block)?;
+            self.include_execution_payload_bid(block)?;
+            return Ok(());
+        }
+
         self.include_randao_reveal(block, verified_proposer_index)?;
         self.include_proposer_slashings(block)?;
         self.include_attester_slashings(block)?;
@@ -299,6 +327,62 @@ where
                 self.spec,
             )?;
             self.sets.xmss_sets.push(set);
+            return Ok(());
+        }
+
+        if block.fork_name_unchecked().pq_das_enabled() {
+            self.sets.pq_das = true;
+            block
+                .fork_name(self.spec)
+                .map_err(SignatureSetError::InconsistentBlockFork)?;
+            let proposer_index = if let Some(proposer_index) = verified_proposer_index {
+                proposer_index
+            } else {
+                self.state
+                    .get_beacon_proposer_index(block.slot(), self.spec)? as u64
+            };
+            if proposer_index != block.message().proposer_index() {
+                return Err(SignatureSetError::IncorrectBlockProposer {
+                    block: block.message().proposer_index(),
+                    local_shuffling: proposer_index,
+                }
+                .into());
+            }
+            let proposer_epoch = block.slot().epoch(E::slots_per_epoch());
+            let domain = self.spec.get_domain(
+                proposer_epoch,
+                Domain::BeaconProposer,
+                &self.state.fork(),
+                self.state.genesis_validators_root(),
+            );
+            let message = if let Some(root) = block_root {
+                SigningData {
+                    object_root: root,
+                    domain,
+                }
+                .tree_hash_root()
+            } else {
+                block.message().signing_root(domain)
+            };
+            let sig = block.signature_pq_das()?;
+            let validator = self.state.get_validator(proposer_index as usize)?;
+            if validator.is_pq_validator(proposer_epoch) {
+                if let Some(xmss_sig) = sig.as_xmss() {
+                    self.sets.xmss_sets.push(XmssSignatureSet::owned(
+                        validator.pq_pubkey_xmss(),
+                        message,
+                        xmss_sig,
+                    ));
+                } else {
+                    self.sets.invalid = true;
+                }
+            } else if let Some(check) =
+                bls_check_for_validator(self.state, proposer_index as usize, message, sig)?
+            {
+                self.sets.pq_das_bls_sets.push(check);
+            } else {
+                self.sets.invalid = true;
+            }
             return Ok(());
         }
 
@@ -342,6 +426,37 @@ where
             return Ok(());
         }
 
+        if let Ok(randao_reveal) = block.message().body().randao_reveal_pq_das() {
+            self.sets.pq_das = true;
+            let proposer_index = if let Some(proposer_index) = verified_proposer_index {
+                proposer_index
+            } else {
+                self.state
+                    .get_beacon_proposer_index(block.slot(), self.spec)? as u64
+            };
+            let epoch = block.slot().epoch(E::slots_per_epoch());
+            let proposer = self.state.get_validator(proposer_index as usize)?;
+            if proposer.is_pq_validator(epoch) {
+                match randao_reveal.as_vrf() {
+                    Some(proof) if is_valid_vrf_proof(&proof, block.slot(), proposer.vrf_root) => {}
+                    _ => self.sets.invalid = true,
+                }
+            } else {
+                let domain = self.spec.get_domain(
+                    epoch,
+                    Domain::Randao,
+                    &self.state.fork(),
+                    self.state.genesis_validators_root(),
+                );
+                let signing_root = epoch.signing_root(domain);
+                match (randao_reveal.as_bls(), proposer.pubkey.decompress()) {
+                    (Some(sig), Ok(pk)) => self.sets.pq_das_bls_sets.push((pk, signing_root, sig)),
+                    _ => self.sets.invalid = true,
+                }
+            }
+            return Ok(());
+        }
+
         let set = randao_signature_set(
             self.state,
             self.get_pubkey.clone(),
@@ -367,6 +482,48 @@ where
                 )?;
                 self.sets.xmss_sets.push(set_1);
                 self.sets.xmss_sets.push(set_2);
+            }
+            return Ok(());
+        }
+
+        if let Ok(proposer_slashings) = block.message().body().proposer_slashings_pq_das() {
+            self.sets.pq_das = true;
+            for proposer_slashing in proposer_slashings.iter() {
+                let proposer_index = proposer_slashing.proposer_index() as usize;
+                for signed_header in [
+                    &proposer_slashing.signed_header_1,
+                    &proposer_slashing.signed_header_2,
+                ] {
+                    let epoch = signed_header.message.slot.epoch(E::slots_per_epoch());
+                    let domain = self.spec.get_domain(
+                        epoch,
+                        Domain::BeaconProposer,
+                        &self.state.fork(),
+                        self.state.genesis_validators_root(),
+                    );
+                    let message = signed_header.message.signing_root(domain);
+                    let validator = self.state.get_validator(proposer_index)?;
+                    if validator.is_pq_validator(epoch) {
+                        if let Some(xmss_sig) = signed_header.signature.as_xmss() {
+                            self.sets.xmss_sets.push(XmssSignatureSet::owned(
+                                validator.pq_pubkey_xmss(),
+                                message,
+                                xmss_sig,
+                            ));
+                        } else {
+                            self.sets.invalid = true;
+                        }
+                    } else if let Some(check) = bls_check_for_validator(
+                        self.state,
+                        proposer_index,
+                        message,
+                        &signed_header.signature,
+                    )? {
+                        self.sets.pq_das_bls_sets.push(check);
+                    } else {
+                        self.sets.invalid = true;
+                    }
+                }
             }
             return Ok(());
         }
@@ -414,6 +571,16 @@ where
                     return Ok(());
                 }
 
+                if let AttesterSlashingRef::PqDas(attester_slashing) = attester_slashing {
+                    for indexed_attestation in [
+                        &attester_slashing.attestation_1,
+                        &attester_slashing.attestation_2,
+                    ] {
+                        self.include_indexed_attestation_pq_das(indexed_attestation)?;
+                    }
+                    return Ok(());
+                }
+
                 let (set_1, set_2) = attester_slashing_signature_sets(
                     self.state,
                     self.get_pubkey.clone(),
@@ -442,6 +609,46 @@ where
                 self.sets.invalid = true;
             }
             Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    /// Includes the dual-mode signatures of a `pq_das` indexed attestation.
+    fn include_indexed_attestation_pq_das(
+        &mut self,
+        indexed_attestation: &IndexedAttestationPqDas<E>,
+    ) -> Result<()> {
+        self.sets.pq_das = true;
+        if indexed_attestation.signature.len() != indexed_attestation.attesting_indices.len() {
+            self.sets.invalid = true;
+            return Ok(());
+        }
+        let att_epoch = indexed_attestation.data.slot.epoch(E::slots_per_epoch());
+        let signing_root =
+            indexed_attestation_signing_root_pq_das(self.state, indexed_attestation, self.spec);
+        for (&validator_index, signature) in indexed_attestation
+            .attesting_indices
+            .iter()
+            .zip(indexed_attestation.signature.iter())
+        {
+            let validator = self.state.get_validator(validator_index as usize)?;
+            if validator.is_pq_validator(att_epoch) {
+                if let Some(xmss_sig) = signature.as_xmss() {
+                    self.sets.xmss_sets.push(XmssSignatureSet::owned(
+                        validator.pq_pubkey_xmss(),
+                        signing_root,
+                        xmss_sig,
+                    ));
+                } else {
+                    self.sets.invalid = true;
+                }
+            } else if let Some(check) =
+                bls_check_for_validator(self.state, validator_index as usize, signing_root, signature)?
+            {
+                self.sets.pq_das_bls_sets.push(check);
+            } else {
+                self.sets.invalid = true;
+            }
         }
         Ok(())
     }
@@ -478,6 +685,9 @@ where
 
                 if let IndexedAttestationRef::Izar(indexed_attestation) = indexed_attestation {
                     return self.include_indexed_attestation_izar(indexed_attestation);
+                }
+                if let IndexedAttestationRef::PqDas(indexed_attestation) = indexed_attestation {
+                    return self.include_indexed_attestation_pq_das(indexed_attestation);
                 }
 
                 self.sets.push(indexed_attestation_signature_set(
@@ -531,6 +741,47 @@ where
         &mut self,
         block: &'a SignedBeaconBlock<E, Payload>,
     ) -> Result<()> {
+        if let Ok(voluntary_exits) = block.message().body().voluntary_exits_pq_das() {
+            self.sets.pq_das = true;
+            let current_epoch = self.state.current_epoch();
+            for exit in voluntary_exits.iter() {
+                let validator_index = exit.message.validator_index as usize;
+                let validator = self.state.get_validator(validator_index)?;
+                if validator.is_pq_validator(current_epoch) {
+                    let domain = self.spec.compute_domain(
+                        Domain::VoluntaryExit,
+                        self.spec.pq_das_fork_version,
+                        self.state.genesis_validators_root(),
+                    );
+                    let message = exit.message.signing_root(domain);
+                    if let Some(xmss_sig) = exit.signature.as_xmss() {
+                        self.sets.xmss_sets.push(XmssSignatureSet::owned(
+                            validator.pq_pubkey_xmss(),
+                            message,
+                            xmss_sig,
+                        ));
+                    } else {
+                        self.sets.invalid = true;
+                    }
+                } else {
+                    let domain = self.spec.compute_domain(
+                        Domain::VoluntaryExit,
+                        self.spec.capella_fork_version,
+                        self.state.genesis_validators_root(),
+                    );
+                    let message = exit.message.signing_root(domain);
+                    if let Some(check) =
+                        bls_check_for_validator(self.state, validator_index, message, &exit.signature)?
+                    {
+                        self.sets.pq_das_bls_sets.push(check);
+                    } else {
+                        self.sets.invalid = true;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         let Ok(voluntary_exits) = block.message().body().voluntary_exits() else {
             // An Izar block has no voluntary exits.
             return Ok(());
@@ -604,6 +855,49 @@ where
         }
 
         if let Ok(signed_execution_payload_bid) =
+            block.message().body().signed_execution_payload_bid_pq_das()
+        {
+            self.sets.pq_das = true;
+            let bid = &signed_execution_payload_bid.message;
+            if bid.builder_index != types::consts::gloas::BUILDER_INDEX_SELF_BUILD {
+                let bid_epoch = bid.slot.epoch(E::slots_per_epoch());
+                let bid_fork = self.spec.fork_at_epoch(bid_epoch);
+                let domain = self.spec.get_domain(
+                    bid_epoch,
+                    Domain::BeaconBuilder,
+                    &bid_fork,
+                    self.state.genesis_validators_root(),
+                );
+                let message = bid.signing_root(domain);
+                let builder = self
+                    .state
+                    .get_builder(bid.builder_index)
+                    .map_err(|_| SignatureSetError::BuilderUnknown(bid.builder_index))?;
+                if builder.is_pq_builder(bid_epoch) {
+                    if let Some(xmss_sig) = signed_execution_payload_bid.signature.as_xmss() {
+                        self.sets.xmss_sets.push(XmssSignatureSet::owned(
+                            builder.pq_pubkey_xmss(),
+                            message,
+                            xmss_sig,
+                        ));
+                    } else {
+                        self.sets.invalid = true;
+                    }
+                } else if let Some(check) = bls_check_for_builder(
+                    self.state,
+                    bid.builder_index,
+                    message,
+                    &signed_execution_payload_bid.signature,
+                )? {
+                    self.sets.pq_das_bls_sets.push(check);
+                } else {
+                    self.sets.invalid = true;
+                }
+            }
+            return Ok(());
+        }
+
+        if let Ok(signed_execution_payload_bid) =
             block.message().body().signed_execution_payload_bid()
         {
             // TODO(gloas): if we implement a global builder pubkey cache we need to inject it here
@@ -667,14 +961,24 @@ impl<'a> ParallelSignatureSets<'a> {
         if self.invalid {
             return false;
         }
-        // A block before Izar always has a BLS signature, and no signature set is not valid.
-        let bls_valid = if self.izar && self.sets.is_empty() {
+        // A block before Izar/PQ-DAS always has a BLS signature, and no signature set is not valid.
+        let bls_valid = if (self.izar || self.pq_das) && self.sets.is_empty() {
             true
         } else {
             verify_signature_sets(self.sets.iter())
         };
         if !bls_valid {
             return false;
+        }
+        if !self.pq_das_bls_sets.is_empty() {
+            let owned_sets: Vec<SignatureSet<'_>> = self
+                .pq_das_bls_sets
+                .iter()
+                .map(|(pk, msg, sig)| SignatureSet::single_pubkey(sig, Cow::Borrowed(pk), *msg))
+                .collect();
+            if !verify_signature_sets(owned_sets.iter()) {
+                return false;
+            }
         }
         if ordinary.is_empty() {
             return verify_xmss_signature_sets(&self.xmss_sets);

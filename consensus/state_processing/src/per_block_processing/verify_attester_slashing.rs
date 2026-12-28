@@ -28,12 +28,17 @@ pub fn verify_attester_slashing<E: EthSpec>(
     let attestation_1 = attester_slashing.attestation_1();
     let attestation_2 = attester_slashing.attestation_2();
 
-    // Spec: is_slashable_attestation_data
-    verify!(
+    // Spec: is_slashable_attestation_data (3-clause rules in PQ-DAS)
+    let is_slashable = if state.fork_name_unchecked().pq_das_enabled() {
+        super::pq_das::is_slashable_attestation_data_pq_das::<E>(
+            attestation_1.data(),
+            attestation_2.data(),
+        )
+    } else {
         attestation_1.is_double_vote(attestation_2)
-            || attestation_1.is_surround_vote(attestation_2),
-        Invalid::NotSlashable
-    );
+            || attestation_1.is_surround_vote(attestation_2)
+    };
+    verify!(is_slashable, Invalid::NotSlashable);
 
     is_valid_indexed_attestation(state, attestation_1, verify_signatures, spec)
         .map_err(|e| error(Invalid::IndexedAttestation1Invalid(e)))?;
@@ -81,6 +86,48 @@ pub fn verify_attester_slashing_izar_serially<E: EthSpec>(
             indexed_attestation_xmss_signature_sets(state, indexed_attestation, spec)?;
         verify!(
             signature_sets.iter().all(XmssSignatureSet::verify),
+            IndexedAttestationInvalid::BadSignature
+        );
+        Ok(())
+    };
+    verify_attestation(&attester_slashing.attestation_1)
+        .map_err(|e| error(Invalid::IndexedAttestation1Invalid(e)))?;
+    verify_attestation(&attester_slashing.attestation_2)
+        .map_err(|e| error(Invalid::IndexedAttestation2Invalid(e)))?;
+
+    Ok(slashable_indices)
+}
+
+/// Standalone serial verification of a `pq_das` attester slashing (dual-mode BLS/leanXMSS).
+pub fn verify_attester_slashing_pq_das_serially<E: EthSpec>(
+    state: &BeaconState<E>,
+    attester_slashing: &AttesterSlashingPqDas<E>,
+    spec: &ChainSpec,
+) -> Result<Vec<u64>> {
+    let slashable_indices = verify_attester_slashing(
+        state,
+        AttesterSlashingRef::PqDas(attester_slashing),
+        VerifySignatures::False,
+        spec,
+    )?;
+
+    let validator_count = state.validators().len() as u64;
+    let verify_attestation = |indexed_attestation: &IndexedAttestationPqDas<E>| -> std::result::Result<
+        (),
+        BlockOperationError<IndexedAttestationInvalid>,
+    > {
+        if let Some(&highest_index) = indexed_attestation.attesting_indices.last() {
+            verify!(
+                highest_index < validator_count,
+                IndexedAttestationInvalid::UnknownValidator(highest_index)
+            );
+        }
+        verify!(
+            super::pq_das::verify_indexed_attestation_signatures_pq_das_serially(
+                state,
+                indexed_attestation,
+                spec,
+            )?,
             IndexedAttestationInvalid::BadSignature
         );
         Ok(())

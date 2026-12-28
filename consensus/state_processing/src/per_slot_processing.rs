@@ -1,6 +1,7 @@
 use crate::upgrade::{
     upgrade_to_altair, upgrade_to_bellatrix, upgrade_to_capella, upgrade_to_deneb,
     upgrade_to_electra, upgrade_to_fulu, upgrade_to_gloas, upgrade_to_heze, upgrade_to_izar,
+    upgrade_to_pq_das,
 };
 use crate::{per_epoch_processing::EpochProcessingSummary, *};
 use fixed_bytes::FixedBytesExtended;
@@ -114,6 +115,11 @@ pub fn per_slot_processing<E: EthSpec>(
             upgrade_to_izar(state, spec)?;
         }
 
+        // PQ-DAS (branches directly off Gloas).
+        if spec.pq_das_fork_epoch == Some(state.current_epoch()) {
+            upgrade_to_pq_das(state, spec)?;
+        }
+
         // Additionally build all caches so that all valid states that are advanced always have
         // committee caches built, and we don't have to worry about initialising them at higher
         // layers.
@@ -155,6 +161,16 @@ fn cache_state<E: EthSpec>(
 
     // Set the state slot back to what it should be.
     state.slot_mut().safe_sub_assign(1)?;
+
+    // Capture the canonical FFG round target root right after slot 0 of the round completes.
+    if let BeaconState::PqDas(pq_state) = state {
+        let round_start_slot = pq_state
+            .current_round_start_epoch
+            .start_slot(E::slots_per_epoch());
+        if pq_state.slot == round_start_slot {
+            pq_state.current_round_target_root = latest_block_root;
+        }
+    }
 
     Ok(())
 }

@@ -7,6 +7,7 @@ pub mod fulu;
 pub mod gloas;
 pub mod heze;
 pub mod izar;
+pub mod pq_das;
 
 pub use altair::upgrade_to_altair;
 pub use bellatrix::upgrade_to_bellatrix;
@@ -17,3 +18,4 @@ pub use fulu::upgrade_to_fulu;
 pub use gloas::upgrade_to_gloas;
 pub use heze::upgrade_to_heze;
 pub use izar::upgrade_to_izar;
+pub use pq_das::upgrade_to_pq_das;
