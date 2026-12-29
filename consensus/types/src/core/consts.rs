@@ -73,7 +73,7 @@ pub mod pq_das {
         super::altair::TIMELY_TARGET_WEIGHT,
         TIMELY_HEAD_WEIGHT,
     ];
-    pub const PQ_BONUS_SCALE: u64 = 10_000;
+    pub const BLS_HAIRCUT_SCALE: u64 = 10_000;
 
     pub const SAMPLED_ABANDONMENT_AGAINST_THRESHOLD_BPS: u64 = 7_000;
     pub const SAMPLED_ABANDONMENT_MIN_OBSERVATION_BPS: u64 = 8_000;

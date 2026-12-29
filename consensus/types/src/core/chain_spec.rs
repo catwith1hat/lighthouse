@@ -320,6 +320,9 @@ pub struct ChainSpec {
     /// The PQ-DAS fork epoch is optional, with `None` representing "PQ-DAS never happens".
     pub pq_das_fork_epoch: Option<Epoch>,
     pub pq_activation_delay_epochs: u64,
+    pub bls_haircut_start_delay_epochs: u64,
+    pub bls_haircut_duration_epochs: u64,
+    pub bls_haircut_floor_bps: u64,
     pub pq_das_subnet_count: u8,
     pub subnets_per_node_pq_das: u8,
     pub lean_node_decoy_subnets: u8,
@@ -452,6 +455,31 @@ impl ChainSpec {
         let next_fork_name = current_fork_name.next_fork()?;
         let fork_epoch = self.fork_epoch(next_fork_name)?;
         Some((next_fork_name, fork_epoch))
+    }
+
+    /// Linearly scale legacy BLS effective balance from 100% (10,000 bps) down to
+    /// `bls_haircut_floor_bps` (6,000 bps = 60%) over `bls_haircut_duration_epochs` epochs
+    /// starting at `pq_das_fork_epoch + bls_haircut_start_delay_epochs`.
+    pub fn get_bls_effective_balance_factor_bps(&self, epoch: Epoch) -> u64 {
+        let scale = crate::consts::pq_das::BLS_HAIRCUT_SCALE;
+        let Some(fork_epoch) = self.pq_das_fork_epoch else {
+            return scale;
+        };
+        if fork_epoch == self.far_future_epoch {
+            return scale;
+        }
+        let start_epoch = fork_epoch.saturating_add(self.bls_haircut_start_delay_epochs);
+        if epoch <= start_epoch {
+            return scale;
+        }
+        let elapsed = epoch.as_u64().saturating_sub(start_epoch.as_u64());
+        if self.bls_haircut_duration_epochs == 0 || elapsed >= self.bls_haircut_duration_epochs {
+            return self.bls_haircut_floor_bps;
+        }
+        let reduction = (u128::from(scale.saturating_sub(self.bls_haircut_floor_bps))
+            * u128::from(elapsed))
+            / u128::from(self.bls_haircut_duration_epochs);
+        scale.saturating_sub(reduction as u64)
     }
 
     /// The number of attestation subnets at `fork_name`: `ATTESTATION_SUBNET_COUNT`,
@@ -1618,6 +1646,9 @@ impl ChainSpec {
             pq_das_fork_version: [0xda, 0x50, 0x00, 0x00],
             pq_das_fork_epoch: None,
             pq_activation_delay_epochs: 2,
+            bls_haircut_start_delay_epochs: 0,
+            bls_haircut_duration_epochs: 4725,
+            bls_haircut_floor_bps: 6000,
             pq_das_subnet_count: 128,
             subnets_per_node_pq_das: 4,
             lean_node_decoy_subnets: 2,
@@ -1793,6 +1824,7 @@ impl ChainSpec {
             // PQ-DAS
             pq_das_fork_version: [0xda, 0x50, 0x00, 0x01],
             pq_das_fork_epoch: None,
+            bls_haircut_duration_epochs: 16,
             target_audited_attesters_per_epoch: 32,
             max_attestation_signatures_per_block_pq_das: 128,
             max_attester_slashing_signatures_per_block_pq_das: 64,
@@ -2118,6 +2150,9 @@ impl ChainSpec {
             pq_das_fork_version: [0xda, 0x50, 0x00, 0x64],
             pq_das_fork_epoch: None,
             pq_activation_delay_epochs: 2,
+            bls_haircut_start_delay_epochs: 0,
+            bls_haircut_duration_epochs: 4725,
+            bls_haircut_floor_bps: 6000,
             pq_das_subnet_count: 128,
             subnets_per_node_pq_das: 4,
             lean_node_decoy_subnets: 2,
@@ -2492,6 +2527,15 @@ pub struct Config {
     #[serde(default = "default_pq_activation_delay_epochs")]
     #[serde(with = "serde_utils::quoted_u64")]
     pq_activation_delay_epochs: u64,
+    #[serde(default = "default_bls_haircut_start_delay_epochs")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    bls_haircut_start_delay_epochs: u64,
+    #[serde(default = "default_bls_haircut_duration_epochs")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    bls_haircut_duration_epochs: u64,
+    #[serde(default = "default_bls_haircut_floor_bps")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    bls_haircut_floor_bps: u64,
     #[serde(default = "default_pq_das_subnet_count")]
     #[serde(with = "serde_utils::quoted_u8")]
     pq_das_subnet_count: u8,
@@ -2781,6 +2825,18 @@ fn default_pq_das_fork_version() -> [u8; 4] {
 
 const fn default_pq_activation_delay_epochs() -> u64 {
     2
+}
+
+const fn default_bls_haircut_start_delay_epochs() -> u64 {
+    0
+}
+
+const fn default_bls_haircut_duration_epochs() -> u64 {
+    4725
+}
+
+const fn default_bls_haircut_floor_bps() -> u64 {
+    6000
 }
 
 const fn default_pq_das_subnet_count() -> u8 {
@@ -3241,6 +3297,9 @@ impl Config {
                 .pq_das_fork_epoch
                 .map(|epoch| MaybeQuoted { value: epoch }),
             pq_activation_delay_epochs: spec.pq_activation_delay_epochs,
+            bls_haircut_start_delay_epochs: spec.bls_haircut_start_delay_epochs,
+            bls_haircut_duration_epochs: spec.bls_haircut_duration_epochs,
+            bls_haircut_floor_bps: spec.bls_haircut_floor_bps,
             pq_das_subnet_count: spec.pq_das_subnet_count,
             subnets_per_node_pq_das: spec.subnets_per_node_pq_das,
             lean_node_decoy_subnets: spec.lean_node_decoy_subnets,
@@ -3384,6 +3443,9 @@ impl Config {
             pq_das_fork_version,
             pq_das_fork_epoch,
             pq_activation_delay_epochs,
+            bls_haircut_start_delay_epochs,
+            bls_haircut_duration_epochs,
+            bls_haircut_floor_bps,
             pq_das_subnet_count,
             subnets_per_node_pq_das,
             lean_node_decoy_subnets,
@@ -3535,6 +3597,9 @@ impl Config {
             pq_das_fork_version,
             pq_das_fork_epoch: pq_das_fork_epoch.map(|q| q.value),
             pq_activation_delay_epochs,
+            bls_haircut_start_delay_epochs,
+            bls_haircut_duration_epochs,
+            bls_haircut_floor_bps,
             pq_das_subnet_count,
             subnets_per_node_pq_das,
             lean_node_decoy_subnets,

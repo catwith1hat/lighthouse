@@ -330,17 +330,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
             let attesting_indices = get_attesting_indices_from_state(state, attestation)?;
             let mut proposer_reward_numerator = 0;
-            let pq_bonus_bps = if state.fork_name_unchecked().pq_das_enabled() {
-                Some(
-                    state_processing::per_block_processing::pq_das::get_pq_reward_bonus_bps(
-                        state,
-                        data.slot.epoch(T::EthSpec::slots_per_epoch()),
-                        &self.spec,
-                    )?,
-                )
-            } else {
-                None
-            };
             for index in attesting_indices {
                 let index = index as usize;
                 let reward = state.get_base_reward(index)?;
@@ -348,19 +337,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     state
                         .get_attesting_set(data.target.epoch)?
                         .attester_base_reward(index as u64, reward)?
-                } else if let Some(bonus_bps) = pq_bonus_bps {
-                    let att_epoch = data.slot.epoch(T::EthSpec::slots_per_epoch());
-                    if state
-                        .validators()
-                        .get(index)
-                        .is_some_and(|v| v.is_pq_validator(att_epoch))
-                    {
-                        state_processing::per_block_processing::pq_das::apply_pq_bonus(
-                            reward, bonus_bps,
-                        )?
-                    } else {
-                        reward
-                    }
                 } else {
                     reward
                 };

@@ -1,7 +1,6 @@
 //! PQ-DAS (`pq_das`) epoch processing: cumulative Casper FFG rounds, audited-only
-//! inactivity updates and rewards/penalties with Curve B PQ boost, audited-committee
-//! builder pending payment settlement, audited-slots rotation, and EIP-8365 / PQ-native
-//! pending deposits.
+//! inactivity updates and rewards/penalties, audited-committee builder pending payment
+//! settlement, audited-slots rotation, and EIP-8365 / PQ-native pending deposits.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -23,10 +22,7 @@ use types::{
 
 use crate::{
     common::{decrease_balance, increase_balance},
-    per_block_processing::{
-        is_valid_deposit_signature,
-        pq_das::{apply_pq_bonus, get_pq_reward_bonus_bps},
-    },
+    per_block_processing::is_valid_deposit_signature,
     per_epoch_processing::Error,
 };
 
@@ -407,7 +403,7 @@ pub fn process_inactivity_updates<E: EthSpec>(
 }
 
 /// Compute `pq_das` rewards and penalties for `flag_index` (audited-only, `S`-scaled,
-/// Curve B PQ bonus on rewards only, slashed unwithdrawable validators pay 1x penalty).
+/// slashed unwithdrawable validators pay 1x penalty).
 pub fn get_flag_index_deltas<E: EthSpec>(
     state: &BeaconState<E>,
     flag_index: usize,
@@ -428,7 +424,6 @@ pub fn get_flag_index_deltas<E: EthSpec>(
         .get(flag_index)
         .ok_or(Error::InvalidFlagIndex(flag_index))?;
     let audited_indices = audited_indices_previous_epoch(state)?;
-    let pq_bonus_bps = get_pq_reward_bonus_bps(state, previous_epoch, spec)?;
     let in_leak = state.is_in_inactivity_leak(previous_epoch, spec)?;
 
     if !audited_indices.is_empty() {
@@ -473,10 +468,7 @@ pub fn get_flag_index_deltas<E: EthSpec>(
                         * u128::from(weight)
                         * u128::from(participating_increments);
                     let scaled = (num / u128::from(audited_increments)) * u128::from(s_mult);
-                    let mut flag_reward = (scaled / u128::from(WEIGHT_DENOMINATOR)) as u64;
-                    if validator.is_pq_validator(previous_epoch) {
-                        flag_reward = apply_pq_bonus(flag_reward, pq_bonus_bps)?;
-                    }
+                    let flag_reward = (scaled / u128::from(WEIGHT_DENOMINATOR)) as u64;
                     rewards[index] = rewards[index].safe_add(flag_reward)?;
                 }
             } else if flag_index != TIMELY_HEAD_FLAG_INDEX {
@@ -968,22 +960,76 @@ mod tests {
     }
 
     #[test]
-    fn audited_only_rewards_penalties_curve_b_and_builder_payments() {
+    fn audited_only_rewards_penalties_bls_eb_haircut_and_builder_payments() {
         let (mut state, _, spec) = make_state(64, 1);
-        // Curve B math checks: q=0 -> 5000, q=5000 -> 4687, q=10000 -> 0.
-        assert_eq!(get_pq_reward_bonus_bps(&state, Epoch::new(1), &spec).unwrap(), 5000);
+        // Linear 100% -> 60% schedule checks (minimal duration = 16 epochs).
+        assert_eq!(spec.get_bls_effective_balance_factor_bps(Epoch::new(0)), 10_000);
+        assert_eq!(spec.get_bls_effective_balance_factor_bps(Epoch::new(1)), 10_000);
+        assert_eq!(spec.get_bls_effective_balance_factor_bps(Epoch::new(9)), 8_000);
+        assert_eq!(spec.get_bls_effective_balance_factor_bps(Epoch::new(17)), 6_000);
+        assert_eq!(spec.get_bls_effective_balance_factor_bps(Epoch::new(100)), 6_000);
+
+        let mut unscheduled = spec.clone();
+        unscheduled.pq_das_fork_epoch = Some(spec.far_future_epoch);
+        assert_eq!(unscheduled.get_bls_effective_balance_factor_bps(Epoch::new(0)), 10_000);
+
+        let mut instant = spec.clone();
+        instant.bls_haircut_duration_epochs = 0;
+        assert_eq!(instant.get_bls_effective_balance_factor_bps(Epoch::new(1)), 10_000);
+        assert_eq!(instant.get_bls_effective_balance_factor_bps(Epoch::new(2)), 6_000);
+
+        // Ramp verification via single_pass effective_balance updates:
+        // validator 0 = PQ (stays 32 ETH), validator 32 = BLS (drops to 19 ETH),
+        // validator 33 = BLS 32.05 ETH (tests 1-ETH Day 1-2 reset trap).
         for i in 0..32 {
             state.get_validator_mut(i).unwrap().pq_activation_epoch = Some(Epoch::new(0));
         }
-        assert_eq!(get_pq_reward_bonus_bps(&state, Epoch::new(1), &spec).unwrap(), 4687);
-        for i in 32..64 {
+        *state.balances_mut().get_mut(33).unwrap() = 32 * ETH + ETH / 20;
+        for ep in 1..=16 {
+            *state.slot_mut() = Epoch::new(ep).start_slot(E::slots_per_epoch());
+            state.build_caches(&spec).unwrap();
+            crate::per_epoch_processing::effective_balance_updates::process_effective_balance_updates_slow(
+                &mut state, &spec,
+            )
+            .unwrap();
+        }
+        assert_eq!(state.get_effective_balance(0).unwrap(), 32 * ETH);
+        assert_eq!(state.get_effective_balance(32).unwrap(), 19 * ETH);
+        assert_eq!(state.get_effective_balance(33).unwrap(), 19 * ETH);
+        // Healthy 32 ETH BLS validator stays active (unmodified registry updates).
+        assert_eq!(state.get_validator(32).unwrap().exit_epoch, spec.far_future_epoch);
+
+        // Instant reset on pq_activation_epoch: both 19 -> 32 ETH and 1-ETH trap (31 -> 32 ETH).
+        let reset_epoch = state.next_epoch().unwrap();
+        state.get_validator_mut(32).unwrap().pq_activation_epoch = Some(reset_epoch);
+        *state.balances_mut().get_mut(33).unwrap() = 32 * ETH + ETH / 20;
+        state.get_validator_mut(33).unwrap().effective_balance = 31 * ETH;
+        state.get_validator_mut(33).unwrap().pq_activation_epoch = Some(reset_epoch);
+        // Post-fork unactivated 32 ETH legacy BLS deposit gets 19 ETH EB (< 32 ETH).
+        let mut dep_v = state.get_validator(34).unwrap().clone();
+        dep_v.activation_eligibility_epoch = spec.far_future_epoch;
+        dep_v.activation_epoch = spec.far_future_epoch;
+        dep_v.effective_balance = 32 * ETH;
+        dep_v.pq_activation_epoch = None;
+        *state.get_validator_mut(34).unwrap() = dep_v;
+        *state.balances_mut().get_mut(34).unwrap() = 32 * ETH;
+
+        crate::per_epoch_processing::effective_balance_updates::process_effective_balance_updates_slow(
+            &mut state, &spec,
+        )
+        .unwrap();
+        assert_eq!(state.get_effective_balance(32).unwrap(), 32 * ETH);
+        assert_eq!(state.get_effective_balance(33).unwrap(), 32 * ETH);
+        assert_eq!(state.get_effective_balance(34).unwrap(), 19 * ETH);
+        assert!(!state.get_validator(34).unwrap().is_eligible_for_activation_queue(&spec, ForkName::PqDas));
+
+        // Reset fresh state for rewards/penalties/builder tests at the 60% floor (32 vs 19 ETH).
+        let (mut state, _, spec) = make_state(64, 1);
+        for i in 0..32 {
             state.get_validator_mut(i).unwrap().pq_activation_epoch = Some(Epoch::new(0));
         }
-        assert_eq!(get_pq_reward_bonus_bps(&state, Epoch::new(1), &spec).unwrap(), 0);
-
-        // Reset: make half PQ (bonus = 4687 bps) and advance to epoch 2 (so previous_epoch == 1 >= fork).
         for i in 32..64 {
-            state.get_validator_mut(i).unwrap().pq_activation_epoch = None;
+            state.get_validator_mut(i).unwrap().effective_balance = 19 * ETH;
         }
         *state.slot_mut() = Epoch::new(2).start_slot(E::slots_per_epoch());
         state.build_caches(&spec).unwrap();
@@ -994,8 +1040,6 @@ mod tests {
         let committee_count = state.get_committee_count_at_slot(audited_slot).unwrap();
         assert_eq!(committee_count, 2);
 
-        // Pick one audited PQ validator, one audited BLS validator (participating), one audited
-        // PQ validator (absent), one unaudited validator, and one unaudited slashed validator.
         let pq_good = *committee.iter().find(|&&i| i < 32).unwrap();
         let bls_good = *committee.iter().find(|&&i| i >= 32).unwrap();
         let pq_absent = *committee.iter().find(|&&i| i < 32 && i != pq_good).unwrap();
@@ -1027,19 +1071,14 @@ mod tests {
         let (rewards, penalties) = get_flag_index_deltas(&state, TIMELY_TARGET_FLAG_INDEX, &spec).unwrap();
         assert_eq!(rewards[unaudited], 0);
         assert_eq!(penalties[unaudited], 0);
-        assert!(rewards[pq_good] > rewards[bls_good]);
-        assert_eq!(
-            rewards[pq_good],
-            apply_pq_bonus(rewards[bls_good], 4687).unwrap()
-        );
-        // Absent PQ validator gets S-scaled penalty WITHOUT PQ boost.
+        let ratio = rewards[pq_good] as f64 / rewards[bls_good] as f64;
+        assert!((1.65..=1.72).contains(&ratio), "unexpected PQ/BLS reward ratio: {ratio}");
         let base_absent = state.get_base_reward(pq_absent).unwrap();
         assert_eq!(
             penalties[pq_absent],
             base_absent * PARTICIPATION_FLAG_WEIGHTS_PQ_DAS[TIMELY_TARGET_FLAG_INDEX] * committee_count
                 / WEIGHT_DENOMINATOR
         );
-        // Slashed unaudited validator gets 1x non-head penalty.
         let base_slashed = state.get_base_reward(slashed_unaudited).unwrap();
         assert_eq!(
             penalties[slashed_unaudited],
@@ -1057,7 +1096,10 @@ mod tests {
         assert_eq!(state.get_inactivity_score(pq_absent).unwrap(), spec.inactivity_score_bias);
 
         // Builder pending payments: 60% of audited committee balance settles.
-        let committee_balance = committee.len() as u64 * 32 * ETH;
+        let committee_balance: u64 = committee
+            .iter()
+            .map(|&idx| state.get_effective_balance(idx).unwrap())
+            .sum();
         let quorum = committee_balance * spec.builder_payment_threshold_numerator
             / spec.builder_payment_threshold_denominator;
         *state.builder_pending_payments_mut().unwrap().get_mut(0).unwrap() =

@@ -1678,17 +1678,26 @@ fn process_single_effective_balance_update(
     // Use the higher effective balance limit if post-Electra and compounding withdrawal credentials
     // are set.
     let effective_balance_limit = validator.get_max_effective_balance(spec, state_ctxt.fork_name);
+    let pq_das_enabled = state_ctxt.fork_name.pq_das_enabled();
+    let scaled_balance = if pq_das_enabled && !validator.is_pq_validator(state_ctxt.next_epoch) {
+        let factor_bps = spec.get_bls_effective_balance_factor_bps(state_ctxt.next_epoch);
+        let scale = types::consts::pq_das::BLS_HAIRCUT_SCALE;
+        ((u128::from(balance) * u128::from(factor_bps)) / u128::from(scale)) as u64
+    } else {
+        balance
+    };
 
     let old_effective_balance = validator.effective_balance;
-    let new_effective_balance = if balance.safe_add(eb_ctxt.downward_threshold)?
+    let new_effective_balance = if scaled_balance.safe_add(eb_ctxt.downward_threshold)?
         < validator.effective_balance
         || validator
             .effective_balance
             .safe_add(eb_ctxt.upward_threshold)?
-            < balance
+            < scaled_balance
+        || (pq_das_enabled && validator.pq_activation_epoch == Some(state_ctxt.next_epoch)) // Recompute balance on BLS haircut reset.
     {
         min(
-            balance.safe_sub(balance.safe_rem(spec.effective_balance_increment)?)?,
+            scaled_balance.safe_sub(scaled_balance.safe_rem(spec.effective_balance_increment)?)?,
             effective_balance_limit,
         )
     } else {

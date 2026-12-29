@@ -1,6 +1,5 @@
 //! PQ-DAS (`pq_das`) block processing, dual-mode cryptography (BLS + leanXMSS + VRF),
-//! secret VRF-audited committee enforcement, EIP-8483 registration requests, and Curve B
-//! PQ reward boost helpers.
+//! secret VRF-audited committee enforcement, and EIP-8483 registration requests.
 
 use super::{
     ParentBidFields, apply_execution_payload_bid,
@@ -52,7 +51,7 @@ use types::{
         gloas::{BUILDER_INDEX_SELF_BUILD, PAYLOAD_BUILDER_VERSION},
         pq_das::{
             DOMAIN_PQ_DAS_AUDIT, PARTICIPATION_FLAG_WEIGHTS as PARTICIPATION_FLAG_WEIGHTS_PQ_DAS,
-            PQ_BONUS_SCALE, XMSS_DEPOSIT_PREFIX,
+            XMSS_DEPOSIT_PREFIX,
         },
     },
     is_builder_withdrawal_credential, is_valid_vrf_proof, pubkey_xmss_bytes, xmss_verify,
@@ -406,40 +405,6 @@ pub fn verify_gossip_signature_lengths_pq_das<E: EthSpec, Payload: AbstractExecP
         }
     }
     Ok(())
-}
-
-/// Return the smooth relative PQ reward boost (Curve B) in basis points (`0..=5_000`):
-/// `bonus(p) = (1 - p^4) / 2`.
-pub fn get_pq_reward_bonus_bps<E: EthSpec>(
-    state: &BeaconState<E>,
-    epoch: Epoch,
-    spec: &ChainSpec,
-) -> Result<u64, BeaconStateError> {
-    let total_active_balance = state.get_total_active_balance()?;
-    let total_increments = std::cmp::max(
-        1u64,
-        total_active_balance.safe_div(spec.effective_balance_increment)?,
-    );
-    let mut pq_balance = 0u64;
-    for validator in state.validators() {
-        if validator.is_active_at(epoch) && validator.is_pq_validator(epoch) {
-            pq_balance.safe_add_assign(validator.effective_balance)?;
-        }
-    }
-    let pq_increments = std::cmp::min(
-        pq_balance.safe_div(spec.effective_balance_increment)?,
-        total_increments,
-    );
-    let scale = u128::from(PQ_BONUS_SCALE);
-    let q = (u128::from(pq_increments) * scale) / u128::from(total_increments);
-    let q4 = (q * q * q * q) / (scale * scale * scale);
-    Ok((scale.saturating_sub(q4) / 2) as u64)
-}
-
-/// Apply a basis-point PQ reward boost to `amount`.
-pub fn apply_pq_bonus(amount: u64, bonus_bps: u64) -> Result<u64, ArithError> {
-    let bonus = ((u128::from(amount) * u128::from(bonus_bps)) / u128::from(PQ_BONUS_SCALE)) as u64;
-    amount.safe_add(bonus)
 }
 
 /// Verify and mix the `pq_das` RANDAO reveal (VRF proof for PQ proposer, BLS sig otherwise).
@@ -1381,7 +1346,6 @@ pub fn process_attestation_pq_das<E: EthSpec>(
 
     let is_same_slot = state.is_attestation_same_slot(data)?;
     let s_mult = audit_entry.committee_count;
-    let pq_bonus_bps = get_pq_reward_bonus_bps(state, att_epoch, spec)?;
     let current_round_start_epoch = match state {
         BeaconState::PqDas(pq_state) => pq_state.current_round_start_epoch,
         _ => return Err(BlockProcessingError::IncorrectStateType),
@@ -1393,12 +1357,8 @@ pub fn process_attestation_pq_das<E: EthSpec>(
     for index in attesting_indices {
         let validator_effective_balance = state.epoch_cache().get_effective_balance(index)?;
         let validator_slashed = state.slashings_cache().is_slashed(index);
-        let is_pq = state.get_validator(index)?.is_pq_validator(att_epoch);
 
-        let mut attester_base = state.get_base_reward(index)?.safe_mul(s_mult)?;
-        if is_pq {
-            attester_base = apply_pq_bonus(attester_base, pq_bonus_bps)?;
-        }
+        let attester_base = state.get_base_reward(index)?.safe_mul(s_mult)?;
 
         let had_no_participation = state
             .get_epoch_participation_mut(att_epoch, previous_epoch, current_epoch)?

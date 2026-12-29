@@ -1,9 +1,9 @@
 //! Secret VRF-audited attestation packing for `pq_das` blocks (`specs/_features/pq_das/validator.md`).
 //!
 //! Only attestations belonging to the block's secret-audited committees (`get_block_audited_slot_range`
-//! + `compute_audited_committee_index`) are eligible. PQ-active attesters are ranked ahead of legacy
-//! BLS attesters to maximize the proposer's Curve B PQ bonus within `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`
-//! and `MAX_ATTESTATIONS_PQ_DAS`.
+//! + `compute_audited_committee_index`) are eligible. Candidates are ranked by descending
+//! `effective_balance` (with PQ status as tie-break) to maximize proposer rewards within
+//! `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` and `MAX_ATTESTATIONS_PQ_DAS`.
 
 use crate::BlockProductionError;
 use crate::single_attestation_pool::{PooledSignaturePqDas, SingleAttestationPoolPqDas};
@@ -22,6 +22,7 @@ use types::{
 };
 
 struct Candidate<'a> {
+    effective_balance: u64,
     is_pq: bool,
     attester_index: u64,
     data: &'a AttestationData,
@@ -132,6 +133,7 @@ pub fn compute_block_attestations_pq_das<E: EthSpec>(
                 continue;
             }
             candidates.push(Candidate {
+                effective_balance: validator.effective_balance,
                 is_pq: validator.is_pq_validator(att_epoch),
                 attester_index,
                 data,
@@ -142,10 +144,11 @@ pub fn compute_block_attestations_pq_das<E: EthSpec>(
         }
     }
 
-    // Prioritize PQ-active attesters ahead of legacy BLS attesters to maximize the proposer's
-    // Curve B PQ reward bonus.
+    // Prioritize highest effective_balance first (with PQ status as tie-break) to maximize
+    // proposer rewards.
     candidates.sort_by_key(|c| {
         (
+            std::cmp::Reverse(c.effective_balance),
             if c.is_pq { 0u8 } else { 1u8 },
             c.attester_index,
             c.data.slot,
