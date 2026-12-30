@@ -145,9 +145,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ) -> Result<BeaconBlockSubRewardValue, BeaconChainError> {
         let mut proposer_slashing_reward = 0;
 
-        // [Modified in Izar] The proposer slashings of an Izar block are of XMSS-signed headers.
+        // [Modified in Izar / PQ-DAS] Proposer slashings use XMSS-signed headers in Izar and
+        // ConsensusSignature headers in PQ-DAS.
         let slashed_proposer_indices: Vec<u64> =
             if let Ok(proposer_slashings) = block.body().proposer_slashings_izar() {
+                proposer_slashings
+                    .iter()
+                    .map(|proposer_slashing| proposer_slashing.proposer_index())
+                    .collect()
+            } else if let Ok(proposer_slashings) = block.body().proposer_slashings_pq_das() {
                 proposer_slashings
                     .iter()
                     .map(|proposer_slashing| proposer_slashing.proposer_index())
